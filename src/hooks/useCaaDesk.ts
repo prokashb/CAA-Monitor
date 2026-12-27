@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { collection, doc, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
-import { auth, db, googleProvider } from '../lib/firebase';
+import {
+  isSupabaseConfigured,
+  mapSupabaseUser,
+  setCurrentAuthUser,
+  signInWithGoogleSupabase,
+  signOutSupabase,
+  supabase,
+  type AppAuthUser as User,
+} from '../lib/supabase';
+import { collection, db, doc, limit, onSnapshot, orderBy, query, where } from '../lib/supabaseDb';
 import {
   handleFirestoreError,
   isFirestoreQuotaExceeded,
@@ -184,12 +191,24 @@ export function useCaaDesk(): CaaDeskContextData {
     []
   );
 
-  // 1. Firebase Auth state listener — automatically persists across browser refreshes!
+  // 1. Supabase Auth state listener — automatically persists across browser refreshes & OAuth redirects
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
+    if (!isSupabaseConfigured) {
+      setCurrentAuthUser(null);
+      setFirebaseUser(null);
       setAuthReady(true);
-      if (!user) {
+      setPublicDataLoaded(true);
+      setCallingDataLoaded(true);
+      return;
+    }
+
+    let active = true;
+    const applyAuthUser = (nextUser: User | null) => {
+      if (!active) return;
+      setCurrentAuthUser(nextUser);
+      setFirebaseUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
         setMemberChecked(false);
         setMyMember(null);
         setMyAdminDocExists(false);
@@ -200,8 +219,23 @@ export function useCaaDesk(): CaaDeskContextData {
         updateLiveCacheSlice('caseChunks', []);
         setLiveSession(null);
       }
+    };
+
+    void supabase.auth.getSession().then(({ data, error }) => {
+      if (error) {
+        console.warn('Supabase session restore warning:', error.message);
+      }
+      applyAuthUser(mapSupabaseUser(data?.session?.user));
     });
-    return unsub;
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      applyAuthUser(mapSupabaseUser(nextSession?.user));
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
   }, []);
 
   const uid = firebaseUser?.uid ?? null;
@@ -756,7 +790,7 @@ export function useCaaDesk(): CaaDeskContextData {
   );
 
   const handleSignInWithGoogle = useCallback(async () => {
-    await signInWithPopup(auth, googleProvider);
+    await signInWithGoogleSupabase();
   }, []);
 
   const handleSubmitMemberRequest = useCallback(
@@ -776,7 +810,7 @@ export function useCaaDesk(): CaaDeskContextData {
   );
 
   const logout = useCallback(async () => {
-    await signOut(auth);
+    await signOutSupabase();
   }, []);
 
   const dismissRedirectBanner = useCallback(() => {

@@ -3568,25 +3568,25 @@ async function startServer() {
     });
   });
 
-  // Load public Firebase client config once for the standalone single-page Calling Desk HTML & proxy
-  let publicFirebaseCfg: { projectId: string; firestoreDatabaseId: string; apiKey: string } | null = null;
-  try {
-    const rawCfg = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
-    const parsed = JSON.parse(rawCfg) as {
-      projectId?: string;
-      firestoreDatabaseId?: string;
-      apiKey?: string;
-    };
-    if (parsed.projectId && parsed.firestoreDatabaseId) {
-      publicFirebaseCfg = {
-        projectId: parsed.projectId,
-        firestoreDatabaseId: parsed.firestoreDatabaseId,
-        apiKey: parsed.apiKey || '',
-      };
-    }
-  } catch (err) {
-    console.warn('Unable to load firebase-applet-config.json for standalone calling desk:', err);
-  }
+  // Load public Supabase client config from environment variables for the standalone Calling Desk HTML & proxy
+  const supaUrlEnv = (
+    process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    process.env.SUPABASE_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const supaAnonEnv = (
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  const publicSupabaseCfg =
+    supaUrlEnv && supaAnonEnv ? { url: supaUrlEnv, anonKey: supaAnonEnv } : null;
 
   // =========================================================================
   // Same-Origin Public Proxy for Standalone Absentee & Deficiency Calling Desk
@@ -3651,43 +3651,16 @@ async function startServer() {
       ? val.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, maxLen)
       : '';
 
-  const getFirestoreRestBase = () => {
-    if (!publicFirebaseCfg) return null;
-    return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      publicFirebaseCfg.projectId
-    )}/databases/${encodeURIComponent(publicFirebaseCfg.firestoreDatabaseId)}/documents`;
-  };
+  const getSupabaseHeaders = (extra?: Record<string, string>): Record<string, string> => ({
+    apikey: publicSupabaseCfg?.anonKey || '',
+    Authorization: `Bearer ${publicSupabaseCfg?.anonKey || ''}`,
+    ...(extra ?? {}),
+  });
 
-  const getApiKeyQuery = () =>
-    publicFirebaseCfg?.apiKey ? `?key=${encodeURIComponent(publicFirebaseCfg.apiKey)}` : '';
-
-  const runFirestorePublicQuery = async (structuredQuery: Record<string, unknown>) => {
-    const base = getFirestoreRestBase();
-    if (!base) throw new Error('Calling Desk database configuration is unavailable.');
-    const url = `${base}/desks/${encodeURIComponent(DESK_ID)}:runQuery${getApiKeyQuery()}`;
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ structuredQuery }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const payload = (await resp.json().catch(() => null)) as
-      | Array<{ document?: { name?: string; fields?: Record<string, Record<string, unknown>> }; error?: { message?: string } }>
-      | { error?: { message?: string } }
-      | null;
-    if (!resp.ok) {
-      const errMsg =
-        (payload && !Array.isArray(payload) && payload.error?.message) ||
-        (Array.isArray(payload) && payload[0]?.error?.message) ||
-        `Database request failed (${resp.status})`;
-      const err = new Error(errMsg) as Error & { status?: number };
-      err.status = resp.status;
-      throw err;
+  const fetchCallingDeskDataFromSupabase = async (forceFresh: boolean) => {
+    if (!publicSupabaseCfg) {
+      throw new Error('Calling Desk Supabase configuration is not set.');
     }
-    return Array.isArray(payload) ? payload : [];
-  };
-
-  const fetchCallingDeskDataFromFirestore = async (forceFresh: boolean) => {
     if (!forceFresh && callingDeskCache && Date.now() - callingDeskCache.fetchedAtMs < CALLING_CACHE_TTL_MS) {
       return {
         queueItems: callingDeskCache.queueItems,
@@ -3698,115 +3671,87 @@ async function startServer() {
     if (callingDeskInFlight) return callingDeskInFlight;
 
     callingDeskInFlight = (async () => {
-      const [queueRows, logRows] = await Promise.all([
-        runFirestorePublicQuery({
-          from: [{ collectionId: 'callingQueueChunks' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'deskId' },
-              op: 'EQUAL',
-              value: { stringValue: DESK_ID },
-            },
-          },
-          limit: 500,
-        }),
-        runFirestorePublicQuery({
-          from: [{ collectionId: 'callingLogs' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'deskId' },
-              op: 'EQUAL',
-              value: { stringValue: DESK_ID },
-            },
-          },
-          orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
-          limit: 1000,
-        }),
+      const restBase = `${publicSupabaseCfg.url}/rest/v1`;
+      const deskEnc = encodeURIComponent(DESK_ID);
+      const [qResp, lResp] = await Promise.all([
+        fetch(
+          `${restBase}/calling_queue_chunks?select=chunk_index,data&desk_id=eq.${deskEnc}&order=chunk_index.asc&limit=500`,
+          { method: 'GET', headers: getSupabaseHeaders(), signal: AbortSignal.timeout(20_000) }
+        ),
+        fetch(
+          `${restBase}/calling_logs?select=id,desk_id,created_at,data&desk_id=eq.${deskEnc}&order=created_at.desc&limit=1000`,
+          { method: 'GET', headers: getSupabaseHeaders(), signal: AbortSignal.timeout(20_000) }
+        ),
       ]);
+      if (!qResp.ok) {
+        throw new Error(`Calling queue read failed (${qResp.status})`);
+      }
+      if (!lResp.ok) {
+        throw new Error(`Calling logs read failed (${lResp.status})`);
+      }
+      const qRows = (await qResp.json().catch(() => [])) as Array<{
+        chunk_index?: number;
+        data?: { items?: Array<Record<string, unknown>> };
+      }>;
+      const lRows = (await lResp.json().catch(() => [])) as Array<{
+        id?: string;
+        desk_id?: string;
+        created_at?: string;
+        data?: Record<string, unknown>;
+      }>;
 
-      const strVal = (f: Record<string, Record<string, unknown>> | undefined, k: string) =>
-        typeof f?.[k]?.stringValue === 'string' ? (f[k].stringValue as string) : '';
-      const intVal = (f: Record<string, Record<string, unknown>> | undefined, k: string) => {
-        const raw = f?.[k]?.integerValue ?? f?.[k]?.doubleValue;
-        const n = Number(raw);
-        return Number.isFinite(n) ? Math.trunc(n) : 0;
-      };
-      const boolVal = (f: Record<string, Record<string, unknown>> | undefined, k: string) =>
-        Boolean(f?.[k]?.booleanValue);
-
-      const chunks: Array<{ chunkIndex: number; items: CallingDeskQueueDto[] }> = [];
-      for (const row of queueRows) {
-        const fields = row.document?.fields;
-        if (!fields) continue;
-        const arrayContainer = fields.items?.arrayValue as
-          | { values?: Array<{ mapValue?: { fields?: Record<string, Record<string, unknown>> } }> }
-          | undefined;
-        const vals = Array.isArray(arrayContainer?.values) ? arrayContainer.values : [];
-        const items: CallingDeskQueueDto[] = [];
-        for (const v of vals) {
-          const rf = v.mapValue?.fields;
-          if (!rf) continue;
-          const appId = cleanCallingStr(strVal(rf, 'appId'), 60);
+      const queueItems: CallingDeskQueueDto[] = [];
+      for (const row of qRows) {
+        const items = Array.isArray(row?.data?.items) ? row.data!.items! : [];
+        for (const it of items) {
+          const appId = cleanCallingStr(it?.appId, 60);
           if (!appId) continue;
-          const rawCat = strVal(rf, 'category');
-          const rawAtt = strVal(rf, 'attendance');
-          items.push({
+          const rawCat = typeof it?.category === 'string' ? it.category : '';
+          const rawAtt = typeof it?.attendance === 'string' ? it.attendance : '';
+          queueItems.push({
             appId,
-            iasOfficer: strVal(rf, 'iasOfficer') === 'saksham' ? 'saksham' : 'suboor',
-            name: cleanCallingStr(strVal(rf, 'name'), 120) || 'Unnamed Applicant',
-            mobileNo: cleanCallingStr(strVal(rf, 'mobileNo'), 30),
+            iasOfficer: it?.iasOfficer === 'saksham' ? 'saksham' : 'suboor',
+            name: cleanCallingStr(it?.name, 120) || 'Unnamed Applicant',
+            mobileNo: cleanCallingStr(it?.mobileNo, 30),
             category: CALLING_DESK_VALID_CATS.has(rawCat)
               ? (rawCat as CallingDeskQueueDto['category'])
               : 'rescheduled_normal',
             attendance: rawAtt === 'Attended' || rawAtt === 'Absent' ? rawAtt : 'Unknown',
           });
         }
-        chunks.push({ chunkIndex: intVal(fields, 'chunkIndex'), items });
       }
-      chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
-      const queueItems = chunks
-        .flatMap((c) => c.items)
-        .sort(
-          (a, b) =>
-            (CALLING_DESK_CAT_PRIO[a.category] ?? 9) - (CALLING_DESK_CAT_PRIO[b.category] ?? 9) ||
-            a.name.localeCompare(b.name)
-        );
+      queueItems.sort(
+        (a, b) =>
+          (CALLING_DESK_CAT_PRIO[a.category] ?? 9) - (CALLING_DESK_CAT_PRIO[b.category] ?? 9) ||
+          a.name.localeCompare(b.name)
+      );
 
       const nowIso = new Date().toISOString();
       const todayIso = nowIso.slice(0, 10);
-      const logs: CallingDeskLogDto[] = [];
-      for (const row of logRows) {
-        const docObj = row.document;
-        const lf = docObj?.fields;
-        if (!docObj || !lf) continue;
-        const parts = String(docObj.name || '').split('/');
-        const logId = parts[parts.length - 1] || `call_${Date.now().toString(36)}`;
-        const rawCat = strVal(lf, 'category');
-        const rawOut = strVal(lf, 'callOutcome');
-        const createdTs =
-          typeof lf.createdAt?.timestampValue === 'string'
-            ? (lf.createdAt.timestampValue as string)
-            : '';
-        logs.push({
-          id: logId,
-          deskId: cleanCallingStr(strVal(lf, 'deskId'), 64) || DESK_ID,
-          appId: cleanCallingStr(strVal(lf, 'appId'), 60),
-          iasOfficer: strVal(lf, 'iasOfficer') === 'saksham' ? 'saksham' : 'suboor',
-          applicantName: cleanCallingStr(strVal(lf, 'applicantName'), 120) || 'Applicant',
-          mobileNo: cleanCallingStr(strVal(lf, 'mobileNo'), 30),
+      const logs: CallingDeskLogDto[] = lRows.map((row) => {
+        const ld = row?.data ?? {};
+        const rawCat = typeof ld.category === 'string' ? ld.category : '';
+        const rawOut = typeof ld.callOutcome === 'string' ? ld.callOutcome : '';
+        return {
+          id: cleanCallingStr(row?.id, 120) || `call_${Date.now().toString(36)}`,
+          deskId: cleanCallingStr(row?.desk_id, 64) || DESK_ID,
+          appId: cleanCallingStr(ld.appId, 60),
+          iasOfficer: ld.iasOfficer === 'saksham' ? 'saksham' : 'suboor',
+          applicantName: cleanCallingStr(ld.applicantName, 120) || 'Applicant',
+          mobileNo: cleanCallingStr(ld.mobileNo, 30),
           category: CALLING_DESK_VALID_CATS.has(rawCat)
             ? (rawCat as CallingDeskLogDto['category'])
             : 'rescheduled_normal',
           callOutcome: CALLING_DESK_VALID_OUTCOMES.has(rawOut)
             ? (rawOut as CallingDeskLogDto['callOutcome'])
             : 'not_received',
-          remarks: cleanCallingStr(strVal(lf, 'remarks'), 500),
-          callerName: cleanCallingStr(strVal(lf, 'callerName'), 120) || 'Caller',
-          callDate: cleanCallingStr(strVal(lf, 'callDate'), 20) || todayIso,
-          calledAtIso: cleanCallingStr(strVal(lf, 'calledAtIso'), 40) || createdTs || nowIso,
-          syncedToRegistry: boolVal(lf, 'syncedToRegistry'),
-        });
-      }
+          remarks: cleanCallingStr(ld.remarks, 500),
+          callerName: cleanCallingStr(ld.callerName, 120) || 'Caller',
+          callDate: cleanCallingStr(ld.callDate, 20) || todayIso,
+          calledAtIso: cleanCallingStr(ld.calledAtIso, 40) || row?.created_at || nowIso,
+          syncedToRegistry: Boolean(ld.syncedToRegistry),
+        };
+      });
 
       callingDeskCache = { queueItems, logs, fetchedAtMs: Date.now(), fetchedAtIso: nowIso };
       return { queueItems, logs, fetchedAtIso: nowIso };
@@ -3831,7 +3776,7 @@ async function startServer() {
   app.get('/api/calling-desk/data', async (req, res) => {
     try {
       const forceFresh = req.query.fresh === '1';
-      const data = await fetchCallingDeskDataFromFirestore(forceFresh);
+      const data = await fetchCallingDeskDataFromSupabase(forceFresh);
       res.json({ ok: true, ...data });
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -3841,9 +3786,8 @@ async function startServer() {
   });
 
   app.post('/api/calling-desk/log', async (req, res) => {
-    const base = getFirestoreRestBase();
-    if (!base || !publicFirebaseCfg) {
-      res.status(503).json({ ok: false, error: 'Calling Desk configuration is unavailable.' });
+    if (!publicSupabaseCfg) {
+      res.status(503).json({ ok: false, error: 'Calling Desk Supabase configuration is unavailable.' });
       return;
     }
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -3875,64 +3819,45 @@ async function startServer() {
       : new Date().toISOString().slice(0, 10);
     const calledAtIso = new Date().toISOString().slice(0, 40);
     const logId = `call_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
-    const docPath = `projects/${publicFirebaseCfg.projectId}/databases/${publicFirebaseCfg.firestoreDatabaseId}/documents/desks/${DESK_ID}/callingLogs/${logId}`;
+    const rowData = {
+      deskId: DESK_ID,
+      appId,
+      iasOfficer,
+      applicantName,
+      mobileNo,
+      category,
+      callOutcome,
+      remarks,
+      callerName,
+      callDate,
+      calledAtIso,
+      syncedToRegistry: false,
+    };
 
     try {
-      const resp = await fetch(`${base}:commit${getApiKeyQuery()}`, {
+      const resp = await fetch(`${publicSupabaseCfg.url}/rest/v1/calling_logs`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getSupabaseHeaders({
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
         body: JSON.stringify({
-          writes: [
-            {
-              currentDocument: { exists: false },
-              update: {
-                name: docPath,
-                fields: {
-                  deskId: { stringValue: DESK_ID },
-                  appId: { stringValue: appId },
-                  iasOfficer: { stringValue: iasOfficer },
-                  applicantName: { stringValue: applicantName },
-                  mobileNo: { stringValue: mobileNo },
-                  category: { stringValue: category },
-                  callOutcome: { stringValue: callOutcome },
-                  remarks: { stringValue: remarks },
-                  callerName: { stringValue: callerName },
-                  callDate: { stringValue: callDate },
-                  calledAtIso: { stringValue: calledAtIso },
-                  syncedToRegistry: { booleanValue: false },
-                },
-              },
-              updateTransforms: [
-                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-              ],
-            },
-          ],
+          id: logId,
+          desk_id: DESK_ID,
+          created_at: calledAtIso,
+          updated_at: calledAtIso,
+          data: rowData,
         }),
         signal: AbortSignal.timeout(20_000),
       });
-      const payload = (await resp.json().catch(() => null)) as { error?: { message?: string } } | null;
       if (!resp.ok) {
-        const msg = payload?.error?.message || `Unable to save call status (${resp.status}).`;
+        const payload = (await resp.json().catch(() => null)) as { message?: string } | null;
+        const msg = payload?.message || `Unable to save call status (${resp.status}).`;
         res.status(resp.status === 429 ? 429 : 502).json({ ok: false, error: msg });
         return;
       }
 
-      const savedLog: CallingDeskLogDto = {
-        id: logId,
-        deskId: DESK_ID,
-        appId,
-        iasOfficer,
-        applicantName,
-        mobileNo,
-        category,
-        callOutcome,
-        remarks,
-        callerName,
-        callDate,
-        calledAtIso,
-        syncedToRegistry: false,
-      };
+      const savedLog: CallingDeskLogDto = { id: logId, ...rowData };
       if (callingDeskCache) {
         callingDeskCache = {
           ...callingDeskCache,
@@ -3963,16 +3888,15 @@ async function startServer() {
   };
 
   const serveStandaloneCallingDesk = (req: Request, res: Response, asDownload = false) => {
-    if (!publicFirebaseCfg) {
-      res.status(503).type('text/plain').send('Calling Desk configuration is unavailable.');
+    if (!publicSupabaseCfg) {
+      res.status(503).type('text/plain').send('Calling Desk Supabase configuration is unavailable.');
       return;
     }
     const activePath = normalizePortalPath(store.portalUrl.activePath) ?? DEFAULT_PORTAL_ACTIVE_PATH;
     const portalBaseUrl = deriveSafePortalBaseUrl(req);
     const html = buildCallingDeskStandaloneHtml({
-      projectId: publicFirebaseCfg.projectId,
-      firestoreDatabaseId: publicFirebaseCfg.firestoreDatabaseId,
-      apiKey: publicFirebaseCfg.apiKey,
+      supabaseUrl: publicSupabaseCfg.url,
+      supabaseAnonKey: publicSupabaseCfg.anonKey,
       deskId: DESK_ID,
       officeName: OFFICE_NAME,
       districtName: DISTRICT_NAME,

@@ -15,7 +15,7 @@ import {
   UserCheck,
   UserRound,
 } from 'lucide-react';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from '../lib/supabase';
 import { apiClient } from '../lib/apiClient';
 import { buildCallingDeskStandaloneHtml } from '../lib/callingDeskStandaloneHtml';
 import {
@@ -299,9 +299,8 @@ export function AbsenteeCallingDeskView({
     const portalReturnUrl =
       typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : '';
     const html = buildCallingDeskStandaloneHtml({
-      projectId: firebaseConfig.projectId,
-      firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
-      apiKey: firebaseConfig.apiKey,
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
       deskId: DESK_ID,
       officeName: OFFICE_NAME,
       districtName: DISTRICT_NAME,

@@ -13,9 +13,9 @@ import {
   where,
   writeBatch,
   type DocumentData,
-} from 'firebase/firestore';
-import type { User } from 'firebase/auth';
-import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db } from './firebase';
+} from './supabaseDb';
+import { auth, BOOTSTRAPPED_ADMIN_EMAIL, type AppAuthUser as User } from './supabase';
+import { db } from './supabaseDb';
 import {
   handleFirestoreError,
   isFirestoreQuotaExceeded,
@@ -896,8 +896,8 @@ function isCanonicalDeskDoc(data: DocumentData | undefined): boolean {
   }
   return (
     data.deskId === DESK_ID &&
-    data.createdAt instanceof Timestamp &&
-    data.updatedAt instanceof Timestamp &&
+    (data.createdAt instanceof Timestamp || typeof data.createdAt === 'string') &&
+    (data.updatedAt instanceof Timestamp || typeof data.updatedAt === 'string') &&
     typeof data.reportDate === 'string' &&
     /^\d{4}-\d{2}-\d{2}$/.test(data.reportDate) &&
     VALID_SHIFTS.has(data.activeShift as ShiftName) &&
@@ -938,7 +938,11 @@ function buildCanonicalDeskPayload(desk: DeskState, existingCreatedAt?: unknown)
     ...(desk.categorySummary ? { categorySummary: desk.categorySummary } : {}),
     lastUpdatedBy: cleanStr(desk.lastUpdatedBy, 120) || 'Prokash Barman, Admin',
     lastUpdatedUnit: sanitizeUnit(desk.lastUpdatedUnit, 'BDO Desk'),
-    createdAt: existingCreatedAt instanceof Timestamp ? existingCreatedAt : serverTimestamp(),
+    createdAt:
+      existingCreatedAt instanceof Timestamp ||
+      (typeof existingCreatedAt === 'string' && existingCreatedAt.length > 0)
+        ? existingCreatedAt
+        : serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 }
@@ -6317,7 +6321,8 @@ export async function restoreBackupToFirestore(
       resetCount,
       updatedBy: cleanStr(displayName, 120) || 'Prokash Barman, Admin',
       createdAt:
-        settingsSnap.data()?.createdAt instanceof Timestamp
+        settingsSnap.data()?.createdAt instanceof Timestamp ||
+        typeof settingsSnap.data()?.createdAt === 'string'
           ? settingsSnap.data()!.createdAt
           : serverTimestamp(),
       updatedAt: serverTimestamp(),

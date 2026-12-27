@@ -19,7 +19,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import type { AppAuthUser as User } from '../lib/supabase';
 import {
   DESK_ID,
   DISTRICT_NAME,
@@ -46,7 +46,11 @@ import {
   exportDailyIncrementPdf,
   formatSignedIncrement,
 } from '../lib/dailyIncrementReport';
-import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  SUPABASE_ANON_KEY,
+  SUPABASE_URL,
+  isSupabaseConfigured,
+} from '../lib/supabase';
 import { buildCallingDeskStandaloneHtml } from '../lib/callingDeskStandaloneHtml';
 import { DailyIncrementReportView } from './DailyIncrementReportView';
 import { AbsenteeCallingDeskView } from './AbsenteeCallingDeskView';
@@ -263,9 +267,8 @@ export function AuthGate({
     const portalReturnUrl =
       typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : '';
     const html = buildCallingDeskStandaloneHtml({
-      projectId: firebaseConfig.projectId,
-      firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
-      apiKey: firebaseConfig.apiKey,
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
       deskId: DESK_ID,
       officeName: OFFICE_NAME,
       districtName: DISTRICT_NAME,
@@ -380,6 +383,20 @@ export function AuthGate({
       </header>
 
       {quotaExceeded && <FirestoreQuotaBanner />}
+
+      {!isSupabaseConfigured && (
+        <div
+          role="alert"
+          className="no-print bg-amber-50 border-b border-amber-300 px-6 lg:px-10 py-3 text-xs text-amber-950"
+        >
+          <strong>Supabase setup required:</strong> Add{' '}
+          <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> and{' '}
+          <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> (or{' '}
+          <code className="font-mono font-semibold">NEXT_PUBLIC_*</code> equivalents) to your
+          environment variables, run <code className="font-mono font-semibold">supabase/schema.sql</code>{' '}
+          in your Supabase SQL Editor, and enable the Google provider under Authentication &rarr; Providers.
+        </div>
+      )}
 
       {redirectedFromOldUrl && (
         <div className="no-print bg-amber-50 border-b border-amber-200 px-6 lg:px-10 py-2.5 flex items-center justify-between gap-4 text-xs text-amber-900">
