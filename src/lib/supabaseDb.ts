@@ -373,7 +373,7 @@ function getConflictCols(meta: TableMeta): string {
 function ensureConfigured() {
   if (!isSupabaseConfigured) {
     throw new Error(
-      'Supabase is not configured yet. Please add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or NEXT_PUBLIC_* equivalents) to your environment variables.'
+      'Supabase is not configured yet. Please add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment variables (Settings -> Secrets).'
     );
   }
 }

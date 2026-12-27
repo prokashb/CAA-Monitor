@@ -10,11 +10,6 @@ function stripQuotes(val: string | undefined): string {
     .trim();
 }
 
-function readProcessEnv(name: string): string {
-  if (typeof process === 'undefined' || !process.env) return '';
-  return stripQuotes(process.env[name]);
-}
-
 function normalizeSupabaseUrl(raw: string): { url: string; error: string | null } {
   const cleaned = stripQuotes(raw);
   if (!cleaned) return { url: '', error: null };
@@ -70,25 +65,8 @@ function normalizeSupabaseUrl(raw: string): { url: string; error: string | null 
   }
 }
 
-// Use explicit static import.meta.env references so Vite reliably inlines them in dev and production builds,
-// while guarding against undefined import.meta.env when evaluated under Node/tsx.
-const hasMetaEnv = typeof import.meta !== 'undefined' && Boolean(import.meta.env);
-
-const rawSupabaseUrl =
-  stripQuotes(hasMetaEnv ? import.meta.env.VITE_SUPABASE_URL : undefined) ||
-  stripQuotes(hasMetaEnv ? import.meta.env.NEXT_PUBLIC_SUPABASE_URL : undefined) ||
-  readProcessEnv('VITE_SUPABASE_URL') ||
-  readProcessEnv('NEXT_PUBLIC_SUPABASE_URL');
-
-const rawSupabaseAnonKey =
-  stripQuotes(hasMetaEnv ? import.meta.env.VITE_SUPABASE_ANON_KEY : undefined) ||
-  stripQuotes(hasMetaEnv ? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY : undefined) ||
-  stripQuotes(hasMetaEnv ? import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY : undefined) ||
-  stripQuotes(hasMetaEnv ? import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY : undefined) ||
-  readProcessEnv('VITE_SUPABASE_ANON_KEY') ||
-  readProcessEnv('VITE_SUPABASE_PUBLISHABLE_KEY') ||
-  readProcessEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY') ||
-  readProcessEnv('NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY');
+const rawSupabaseUrl = stripQuotes(import.meta.env.VITE_SUPABASE_URL);
+const rawSupabaseAnonKey = stripQuotes(import.meta.env.VITE_SUPABASE_ANON_KEY);
 
 const normalizedUrlResult = normalizeSupabaseUrl(rawSupabaseUrl);
 
@@ -188,6 +166,41 @@ export const auth = {
   },
 };
 
+export function consumeOAuthErrorFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashRaw = window.location.hash.startsWith('#')
+      ? window.location.hash.slice(1)
+      : window.location.hash;
+    const hashParams = new URLSearchParams(hashRaw);
+
+    const rawDesc =
+      searchParams.get('error_description') ||
+      hashParams.get('error_description') ||
+      searchParams.get('error') ||
+      hashParams.get('error');
+
+    if (!rawDesc) return null;
+
+    // Clear error params from address bar so refreshes don't replay stale errors
+    const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+    window.history.replaceState({}, document.title, cleanUrl);
+    return decodeURIComponent(rawDesc.replace(/\+/g, ' '));
+  } catch {
+    return null;
+  }
+}
+
+export function isEmbeddedInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 export async function signInWithGoogleSupabase(): Promise<void> {
   if (!isSupabaseConfigured) {
     throw new Error(
@@ -199,10 +212,13 @@ export async function signInWithGoogleSupabase(): Promise<void> {
     typeof window !== 'undefined'
       ? `${window.location.origin}${window.location.pathname}`
       : undefined;
-  const { error } = await supabase.auth.signInWithOAuth({
+
+  const embedded = isEmbeddedInIframe();
+  const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: {
       redirectTo,
+      skipBrowserRedirect: embedded,
       queryParams: {
         prompt: 'select_account',
       },
@@ -210,6 +226,18 @@ export async function signInWithGoogleSupabase(): Promise<void> {
   });
   if (error) {
     throw new Error(error.message || 'Unable to start Google Sign-In.');
+  }
+
+  if (embedded) {
+    throw new Error(
+      'Google blocks Sign-In inside an embedded preview frame. Open this app in a full browser tab (or your Vercel URL) and click "Sign in with Google" there.'
+    );
+  }
+
+  if (!data?.url) {
+    throw new Error(
+      'Supabase did not return a Google Sign-In URL. Check that the Google provider is enabled in Supabase -> Authentication -> Providers.'
+    );
   }
 }
 

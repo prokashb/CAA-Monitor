@@ -49,6 +49,8 @@ import {
 import {
   SUPABASE_ANON_KEY,
   SUPABASE_URL,
+  consumeOAuthErrorFromUrl,
+  isEmbeddedInIframe,
   isSupabaseConfigured,
   supabaseConfigError,
 } from '../lib/supabase';
@@ -167,10 +169,13 @@ export function AuthGate({
   useEffect(() => {
     try {
       const url = new URL(window.location.href);
-      if (publicViewMode === 'signin') {
+      const currentView = url.searchParams.get('view');
+      const nextView = publicViewMode === 'signin' ? null : publicViewMode;
+      if (currentView === nextView) return;
+      if (nextView === null) {
         url.searchParams.delete('view');
       } else {
-        url.searchParams.set('view', publicViewMode);
+        url.searchParams.set('view', nextView);
       }
       window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
     } catch {
@@ -181,6 +186,13 @@ export function AuthGate({
   const [submittingReq, setSubmittingReq] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const oauthErr = consumeOAuthErrorFromUrl();
+    if (oauthErr) {
+      setErrorMsg(oauthErr);
+    }
+  }, []);
 
   const [displayName, setDisplayName] = useState(firebaseUser?.displayName ?? '');
   const [designation, setDesignation] = useState('Data Entry Operator');
@@ -397,10 +409,10 @@ export function AuthGate({
             </>
           ) : null}
           Add <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> and{' '}
-          <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> (or{' '}
-          <code className="font-mono font-semibold">NEXT_PUBLIC_*</code> equivalents) to your
-          environment variables, run <code className="font-mono font-semibold">supabase/schema.sql</code>{' '}
-          in your Supabase SQL Editor, and enable the Google provider under Authentication &rarr; Providers.
+          <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> to your
+          environment variables (Settings &rarr; Secrets), run{' '}
+          <code className="font-mono font-semibold">supabase/schema.sql</code> in your Supabase SQL
+          Editor, and enable the Google provider under Authentication &rarr; Providers.
         </div>
       )}
 
@@ -945,8 +957,18 @@ export function AuthGate({
                     </div>
 
                     {errorMsg && (
-                      <div className="p-3 rounded-lg bg-red-950/70 border border-red-800 text-xs text-red-200">
-                        {errorMsg}
+                      <div className="p-3 rounded-lg bg-red-950/70 border border-red-800 text-xs text-red-200 space-y-2">
+                        <p>{errorMsg}</p>
+                        {isEmbeddedInIframe() && typeof window !== 'undefined' && (
+                          <a
+                            href={`${window.location.origin}${window.location.pathname}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-block underline font-semibold text-white hover:text-amber-200"
+                          >
+                            Open app in a full browser tab &rarr;
+                          </a>
+                        )}
                       </div>
                     )}
                   </div>
