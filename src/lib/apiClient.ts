@@ -1,23 +1,75 @@
 import type {
   AccessLevel,
   AccountPasswordStatus,
+  ApplicantCategory,
   AuthSession,
+  CallingEligibleCategory,
+  CallingOutcome,
+  DeoAttendanceRecord,
   DeoDutyType,
+  DeoOfficeType,
+  DeoRosterEntry,
   DeoSchedule,
   DeoScheduleStatus,
+  DeoSex,
   DeskPipelineFields,
   DeskSnapshotPayload,
   DispatchLotStatus,
   ExcelMergeMode,
+  ExcelUploadCategoryChoice,
   IasOfficerKey,
   LoginAccountId,
   LotOfficerKey,
   MappedCaseRecord,
+  MorningSnapshot,
+  NavTabId,
   PipelineStageKey,
   PortalUrlConfig,
   ShiftName,
   StakeholderUnit,
 } from '../types/caa';
+import {
+  acknowledgeHandoverInFirestore,
+  buildSnapshotFromCache,
+  captureMorningSnapshotInFirestore,
+  clearExcelDataInFirestore,
+  commitExcelImportInFirestore,
+  createBulkDeoSchedulesInFirestore,
+  createDeoRosterEntry,
+  createDeoScheduleInFirestore,
+  createDispatchLotInFirestore,
+  createHandoverInFirestore,
+  createShiftLogInFirestore,
+  deleteCallingLogInFirestore,
+  deleteDeoRosterEntry,
+  deleteDeoScheduleInFirestore,
+  deleteLastMergedExcelInFirestore,
+  deleteMorningSnapshotInFirestore,
+  exportFullBackupFromCache,
+  getAttendedNotUploadedForwardedFromCache,
+  inspectExcelAgainstDatabase,
+  markDeoAttendanceCheckInInFirestore,
+  markDeoAttendanceCheckOutInFirestore,
+  markPendingCasesForwardedToDmInFirestore,
+  reconcileDeskFromExcelInFirestore,
+  reconcilePipelineInFirestore,
+  resetPortalUrlInFirestore,
+  restoreBackupToFirestore,
+  searchCaseRecordsFromCache,
+  setCaseRecordHoldInFirestore,
+  submitCallingLogInFirestore,
+  submitDeoEntryInFirestore,
+  syncCallingQueueChunksInFirestore,
+  syncPendingAttendedCallLogsInFirestore,
+  updateCaseRecordInFirestore,
+  updateDeoRosterEntry,
+  updateDeoScheduleInFirestore,
+  updateDispatchLotInFirestore,
+  updateHandoverInFirestore,
+  updateMenuVisibilityInFirestore,
+  updateMorningSnapshotInFirestore,
+  updateShiftLogInFirestore,
+} from './firestoreStore';
 
 export interface AuthStatusAccount {
   id: LoginAccountId;
@@ -38,123 +90,54 @@ export interface AuthStatusResponse {
   adminConfigured: boolean;
   envAdminSet: boolean;
   portalUrl: PortalUrlConfig;
+  deoRoster?: DeoRosterEntry[];
   accounts: AuthStatusAccount[];
 }
 
-async function requestJson<T>(
-  url: string,
-  options: {
-    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-    token?: string | null;
-    body?: unknown;
-  } = {}
-): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
+export class ApiHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
   }
-  if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
-  const res = await fetch(url, {
-    method: options.method ?? 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-  const payload = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg =
-      typeof payload?.error === 'string' ? payload.error : `Request failed (${res.status})`;
-    throw new Error(msg);
-  }
-  return payload as T;
 }
 
 export const apiClient = {
-  getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
+  getDeskState: async (_token: string): Promise<DeskSnapshotPayload> => buildSnapshotFromCache(),
 
-  getPortalUrl: () => requestJson<{ portalUrl: PortalUrlConfig }>('/api/portal/url'),
+  resetPortalUrl: async (_token: string, customSlug?: string) =>
+    resetPortalUrlInFirestore(customSlug),
 
-  resetPortalUrl: (token: string, customSlug?: string) =>
-    requestJson<{ ok: boolean; portalUrl: PortalUrlConfig }>('/api/portal/url/reset', {
-      method: 'POST',
-      token,
-      body: customSlug ? { customSlug } : {},
-    }),
-
-  login: (input: {
-    accountId: LoginAccountId;
-    password?: string;
-    deoName?: string;
-    deoShift?: ShiftName;
-  }) =>
-    requestJson<{ token: string; session: AuthSession }>('/api/auth/login', {
-      method: 'POST',
-      body: input,
-    }),
-
-  getAccounts: (token: string) =>
-    requestJson<{ accounts: AccountPasswordStatus[] }>('/api/auth/accounts', { token }),
-
-  createUser: (
-    token: string,
+  createDeoRoster: async (
+    _token: string,
     input: {
       displayName: string;
-      roleTitle: string;
-      accessLevel: Exclude<AccessLevel, 'admin'>;
-      defaultUnit: StakeholderUnit;
-      requiresPassword?: boolean;
-      password?: string;
-      contactPhone?: string;
-      contactEmail?: string;
+      roleTitle?: string;
+      sex?: DeoSex;
+      office?: DeoOfficeType;
+      isActive?: boolean;
       notes?: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; account: AccountPasswordStatus }>('/api/auth/users', {
-      method: 'POST',
-      token,
-      body: input,
-    }),
+  ) => createDeoRosterEntry(input),
 
-  updateUser: (
-    token: string,
+  updateDeoRoster: async (
+    _token: string,
     id: string,
     input: {
       displayName?: string;
       roleTitle?: string;
-      accessLevel?: AccessLevel;
-      defaultUnit?: StakeholderUnit;
+      sex?: DeoSex;
+      office?: DeoOfficeType;
       isActive?: boolean;
-      requiresPassword?: boolean;
-      password?: string;
-      contactPhone?: string;
-      contactEmail?: string;
       notes?: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; account: AccountPasswordStatus }>(
-      `/api/auth/users/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        token,
-        body: input,
-      }
-    ),
+  ) => updateDeoRosterEntry(id, input),
 
-  setAccountPassword: (token: string, accountId: LoginAccountId, password: string) =>
-    requestJson<{ ok: boolean; accountId: LoginAccountId; updatedAtIso: string }>(
-      '/api/auth/set-password',
-      {
-        method: 'POST',
-        token,
-        body: { accountId, password },
-      }
-    ),
+  deleteDeoRoster: async (_token: string, id: string) => deleteDeoRosterEntry(id),
 
-  getDeskState: (token: string) => requestJson<DeskSnapshotPayload>('/api/desk/state', { token }),
-
-  submitDeoEntry: (
-    token: string,
+  submitDeoEntry: async (
+    _token: string,
     input: {
       logDate: string;
       iasOfficer: IasOfficerKey;
@@ -164,19 +147,12 @@ export const apiClient = {
       remarks?: string;
       deoName?: string;
       shift?: ShiftName;
+      scheduleId?: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; autoForwardedSib: boolean; snapshot?: DeskSnapshotPayload }>(
-      '/api/desk/deo-entry',
-      {
-        method: 'POST',
-        token,
-        body: input,
-      }
-    ),
+  ) => submitDeoEntryInFirestore(input),
 
-  createShiftLog: (
-    token: string,
+  createShiftLog: async (
+    _token: string,
     input: {
       logDate: string;
       shift: ShiftName;
@@ -188,15 +164,10 @@ export const apiClient = {
       remarks: string;
       autoSyncSib?: boolean;
     }
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>('/api/desk/shift-logs', {
-      method: 'POST',
-      token,
-      body: input,
-    }),
+  ) => createShiftLogInFirestore(input),
 
-  updateShiftLog: (
-    token: string,
+  updateShiftLog: async (
+    _token: string,
     id: string,
     input: {
       shift?: ShiftName;
@@ -208,18 +179,10 @@ export const apiClient = {
       memoRef?: string;
       remarks?: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>(
-      `/api/desk/shift-logs/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        token,
-        body: input,
-      }
-    ),
+  ) => updateShiftLogInFirestore(id, input),
 
-  reconcilePipeline: (
-    token: string,
+  reconcilePipeline: async (
+    _token: string,
     input: {
       unit: StakeholderUnit;
       activeShift: ShiftName;
@@ -231,15 +194,10 @@ export const apiClient = {
         sakshamBaselineAttended: number;
       };
     }
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>('/api/desk/pipeline', {
-      method: 'PUT',
-      token,
-      body: input,
-    }),
+  ) => reconcilePipelineInFirestore(input),
 
-  createDeoSchedule: (
-    token: string,
+  createDeoSchedule: async (
+    _token: string,
     input: {
       scheduleDate: string;
       deoName: string;
@@ -253,20 +211,13 @@ export const apiClient = {
       workstation: string;
       remarks: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; schedule: DeoSchedule; snapshot?: DeskSnapshotPayload }>(
-      '/api/desk/deo-schedules',
-      {
-        method: 'POST',
-        token,
-        body: input,
-      }
-    ),
+  ) => createDeoScheduleInFirestore(input),
 
-  updateDeoSchedule: (
-    token: string,
+  updateDeoSchedule: async (
+    _token: string,
     id: string,
     input: {
+      scheduleDate?: string;
       deoName?: string;
       shift?: ShiftName;
       iasOfficer?: LotOfficerKey;
@@ -280,21 +231,52 @@ export const apiClient = {
       scannedFiles?: number;
       uploadedFiles?: number;
       forwardedFiles?: number;
+      reportIasOfficer?: IasOfficerKey;
       duties?: DeoDutyType[];
       remarks?: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; schedule: DeoSchedule; snapshot?: DeskSnapshotPayload }>(
-      `/api/desk/deo-schedules/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        token,
-        body: input,
-      }
-    ),
+  ) => updateDeoScheduleInFirestore(id, input),
 
-  createDispatchLot: (
-    token: string,
+  createBulkDeoSchedules: async (
+    _token: string,
+    entries: {
+      scheduleDate: string;
+      deoName: string;
+      shift: ShiftName;
+      duties: DeoDutyType[];
+      iasOfficer: LotOfficerKey;
+      assignedScanning: number;
+      assignedUploading: number;
+      assignedForwarding: number;
+      workstation?: string;
+      remarks?: string;
+    }[]
+  ) => createBulkDeoSchedulesInFirestore(entries),
+
+  deleteDeoSchedule: async (_token: string, id: string) => deleteDeoScheduleInFirestore(id),
+
+  markDeoAttendanceCheckIn: async (
+    _token: string,
+    input: {
+      attendanceDate?: string;
+      deoAccountId?: string;
+      deoName?: string;
+      shift?: ShiftName;
+      workstation?: string;
+      remarks?: string;
+    }
+  ): Promise<{ ok: boolean; attendance: DeoAttendanceRecord; snapshot?: DeskSnapshotPayload }> =>
+    markDeoAttendanceCheckInInFirestore(input),
+
+  markDeoAttendanceCheckOut: async (
+    _token: string,
+    id: string,
+    remarks?: string
+  ): Promise<{ ok: boolean; attendance: DeoAttendanceRecord; snapshot?: DeskSnapshotPayload }> =>
+    markDeoAttendanceCheckOutInFirestore(id, remarks),
+
+  createDispatchLot: async (
+    _token: string,
     input: {
       memoNumber: string;
       dispatchDate: string;
@@ -307,30 +289,17 @@ export const apiClient = {
       messengerName: string;
       remarks: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>('/api/desk/dispatch-lots', {
-      method: 'POST',
-      token,
-      body: input,
-    }),
+  ) => createDispatchLotInFirestore(input),
 
-  transitionDispatchLot: (
-    token: string,
+  transitionDispatchLot: async (
+    _token: string,
     id: string,
     status: DispatchLotStatus,
     remarks?: string
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>(
-      `/api/desk/dispatch-lots/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        token,
-        body: { status, remarks },
-      }
-    ),
+  ) => updateDispatchLotInFirestore(id, { status, remarks }),
 
-  updateDispatchLot: (
-    token: string,
+  updateDispatchLot: async (
+    _token: string,
     id: string,
     input: {
       memoNumber?: string;
@@ -344,18 +313,10 @@ export const apiClient = {
       status?: DispatchLotStatus;
       remarks?: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>(
-      `/api/desk/dispatch-lots/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        token,
-        body: input,
-      }
-    ),
+  ) => updateDispatchLotInFirestore(id, input),
 
-  createHandover: (
-    token: string,
+  createHandover: async (
+    _token: string,
     input: {
       handoverDate: string;
       outgoingShift: ShiftName;
@@ -367,15 +328,10 @@ export const apiClient = {
       pendingMemoRefs: string;
       nextShiftActions: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>('/api/desk/handovers', {
-      method: 'POST',
-      token,
-      body: input,
-    }),
+  ) => createHandoverInFirestore(input),
 
-  updateHandover: (
-    token: string,
+  updateHandover: async (
+    _token: string,
     id: string,
     input: {
       outgoingShift?: ShiftName;
@@ -388,29 +344,19 @@ export const apiClient = {
       nextShiftActions?: string;
       status?: 'pending' | 'acknowledged';
     }
-  ) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>(
-      `/api/desk/handovers/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        token,
-        body: input,
-      }
-    ),
+  ) => updateHandoverInFirestore(id, input),
 
-  acknowledgeHandover: (token: string, id: string) =>
-    requestJson<{ ok: boolean; snapshot?: DeskSnapshotPayload }>(
-      `/api/desk/handovers/${encodeURIComponent(id)}/acknowledge`,
-      {
-        method: 'PATCH',
-        token,
-      }
-    ),
+  acknowledgeHandover: async (_token: string, id: string) =>
+    acknowledgeHandoverInFirestore(id),
 
-  commitExcelImport: (
-    token: string,
+  inspectExcelAgainstDatabase: (records: MappedCaseRecord[]) =>
+    inspectExcelAgainstDatabase(records),
+
+  commitExcelImport: async (
+    _token: string,
     input: {
       iasOfficer: IasOfficerKey;
+      applicantCategory?: ExcelUploadCategoryChoice;
       fileName: string;
       sheetName: string;
       totalRows: number;
@@ -420,58 +366,172 @@ export const apiClient = {
       mappingSummary: string;
       gpBreakdownSummary: string;
       syncAppliedToPipeline: boolean;
+      syncStagesFromExcel?: boolean;
+      markUploadedFilesDone?: boolean;
+      minTargetStage?: 'forwarded_sib' | 'sib_investigated' | 'screening' | 'forwarded_dm' | 'citizenship_granted';
+      workflowMode?: string;
+      onlyUpdateRelevantColumns?: boolean;
       archiveRecords: boolean;
       mergeMode: ExcelMergeMode;
       activeUnit: StakeholderUnit;
       records: MappedCaseRecord[];
     }
-  ) =>
-    requestJson<{
-      ok: boolean;
-      summary: {
-        updatedCount: number;
-        addedCount: number;
-        preservedCount: number;
-        totalOfficerRecords: number;
-      };
-      snapshot?: DeskSnapshotPayload;
-    }>('/api/desk/excel-imports', {
-      method: 'POST',
-      token,
-      body: input,
-    }),
+  ) => commitExcelImportInFirestore(input),
 
-  searchCaseRecords: (
-    token: string,
-    params: { q: string; officer: string; stage: string }
-  ) => {
-    const qs = new URLSearchParams(params).toString();
-    return requestJson<{
-      totalArchived: number;
-      matchedCount: number;
-      records: (MappedCaseRecord & { iasOfficer: IasOfficerKey })[];
-    }>(`/api/desk/case-records?${qs}`, { token });
-  },
+  clearExcelData: async (
+    _token: string,
+    input: {
+      scope: 'suboor' | 'saksham' | 'all';
+      resetPipelineCounts?: boolean;
+      clearImportHistory?: boolean;
+    }
+  ) => clearExcelDataInFirestore(input),
 
-  updateCaseRecord: (
-    token: string,
+  deleteLastMergedExcel: async (
+    _token: string,
+    input?: {
+      importId?: string;
+      resetPipelineCountsIfLegacy?: boolean;
+    }
+  ) => deleteLastMergedExcelInFirestore(input),
+
+  reconcileDeskFromExcel: async (_token: string) => reconcileDeskFromExcelInFirestore(),
+
+  searchCaseRecords: async (
+    _token: string,
+    params: {
+      q: string;
+      officer: string;
+      stage: string;
+      attendance?: string;
+      category?: string;
+      exportAll?: boolean;
+    }
+  ) => searchCaseRecordsFromCache(params),
+
+  getAttendedNotUploadedForwarded: async (
+    _token: string,
+    params?: {
+      q?: string;
+      officer?: string;
+      stage?: string;
+      gp?: string;
+      exportAll?: boolean;
+    }
+  ) => getAttendedNotUploadedForwardedFromCache(params),
+
+  markPendingCasesForwardedToDm: async (
+    _token: string,
+    input: {
+      officer?: 'all' | IasOfficerKey;
+      memoNo?: string;
+      remarks?: string;
+      activeUnit?: StakeholderUnit;
+    }
+  ) => markPendingCasesForwardedToDmInFirestore(input),
+
+  updateCaseRecord: async (
+    _token: string,
     input: {
       iasOfficer: IasOfficerKey;
       appId: string;
       name?: string;
+      address?: string;
+      mobileNo?: string;
       gp?: string;
       attendance?: 'Attended' | 'Absent' | 'Unknown';
+      category?: ApplicantCategory;
       stage?: PipelineStageKey | 'unassigned';
+      sibReport?: boolean;
+      spDcpReport?: boolean;
+      sibReceivedDate?: string;
+      spDcpReceivedDate?: string;
+      sibReportCategory?: 'old_sep_2026' | 'both_required';
       memoNo?: string;
       remarks?: string;
     }
-  ) =>
-    requestJson<{ ok: boolean; record: MappedCaseRecord & { iasOfficer: IasOfficerKey } }>(
-      '/api/desk/case-records',
-      {
-        method: 'PATCH',
-        token,
-        body: input,
-      }
-    ),
+  ) => updateCaseRecordInFirestore(input),
+
+  setCaseRecordHold: async (
+    _token: string,
+    input: {
+      iasOfficer: IasOfficerKey;
+      appId: string;
+      isOnHold: boolean;
+      reason?: string;
+      instruction?: string;
+    }
+  ) => setCaseRecordHoldInFirestore(input),
+
+  downloadBackup: async (_token: string): Promise<Record<string, unknown>> =>
+    exportFullBackupFromCache(),
+
+  restoreBackup: async (_token: string, backup: Record<string, unknown>) =>
+    restoreBackupToFirestore(backup),
+
+  captureMorningSnapshot: async (
+    _token: string,
+    input: {
+      snapshotDate: string;
+      useLiveDesk?: boolean;
+      overwrite?: boolean;
+      suboorScanning?: number;
+      suboorUploading?: number;
+      suboorForwardedSib?: number;
+      suboorForwardedDm?: number;
+      suboorCitizenshipGranted?: number;
+      sakshamScanning?: number;
+      sakshamUploading?: number;
+      sakshamForwardedSib?: number;
+      sakshamForwardedDm?: number;
+      sakshamCitizenshipGranted?: number;
+      remarks?: string;
+    }
+  ): Promise<{ ok: boolean; morningSnapshot: MorningSnapshot; snapshot: DeskSnapshotPayload }> =>
+    captureMorningSnapshotInFirestore(input),
+
+  updateMorningSnapshot: async (
+    _token: string,
+    id: string,
+    input: {
+      snapshotDate?: string;
+      suboorScanning?: number;
+      suboorUploading?: number;
+      suboorForwardedSib?: number;
+      suboorForwardedDm?: number;
+      suboorCitizenshipGranted?: number;
+      sakshamScanning?: number;
+      sakshamUploading?: number;
+      sakshamForwardedSib?: number;
+      sakshamForwardedDm?: number;
+      sakshamCitizenshipGranted?: number;
+      remarks?: string;
+    }
+  ): Promise<{ ok: boolean; morningSnapshot: MorningSnapshot; snapshot: DeskSnapshotPayload }> =>
+    updateMorningSnapshotInFirestore(id, input),
+
+  deleteMorningSnapshot: async (_token: string, id: string) =>
+    deleteMorningSnapshotInFirestore(id),
+
+  updateMenuVisibility: async (_token: string, hiddenNavTabs: NavTabId[]) =>
+    updateMenuVisibilityInFirestore(hiddenNavTabs),
+
+  submitCallingLog: async (input: {
+    appId: string;
+    iasOfficer: IasOfficerKey;
+    applicantName: string;
+    mobileNo: string;
+    category: CallingEligibleCategory;
+    callOutcome: CallingOutcome;
+    remarks: string;
+    callerName: string;
+  }) => submitCallingLogInFirestore(input),
+
+  syncCallingQueue: async (_token: string) => syncCallingQueueChunksInFirestore(),
+
+  syncPendingAttendedCallLogs: async (_token: string) => syncPendingAttendedCallLogsInFirestore(),
+
+  deleteCallingLog: async (_token: string, id: string) => deleteCallingLogInFirestore(id),
 };
+
+export type { AccountPasswordStatus, AuthSession, DeoSchedule };

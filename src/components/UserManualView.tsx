@@ -50,7 +50,7 @@ const LEVEL_GUIDES: LevelGuide[] = [
     heading: 'Super Admin Operational Manual — 4. Prokash Barman, Admin (All Accessibility)',
     audience: '4. Prokash Barman, Admin (Exclusive Password-Protected Super Admin)',
     accessPolicy:
-      'Sole Super Admin account with unrestricted accessibility across every module, complete modification rights over all operational data (baselines, 6-stage counts, DEO shift schedules, dispatch lots including acknowledged receipts, 24×7 shift logs, handovers, and archived Excel case records), and exclusive control over User Management and user access levels.',
+      'Sole Super Admin account with unrestricted accessibility across every module, complete modification rights over all operational data (baselines, 7-stage counts, DEO shift schedules, dispatch lots including acknowledged receipts, 24×7 shift logs, handovers, and archived Excel case records), and exclusive control over User Management and user access levels.',
     steps: [
       {
         code: '01',
@@ -68,15 +68,15 @@ const LEVEL_GUIDES: LevelGuide[] = [
       },
       {
         code: '02',
-        title: 'Modify 6-Stage Pipeline Counts & IAS Hearing Baselines',
+        title: 'Modify 7-Stage Pipeline Counts & IAS Hearing Baselines',
         summary:
-          'Directly reconcile all 12 stage numbers across both IAS officers and adjust official hearing baseline totals whenever verified revisions occur.',
+          'Directly reconcile all 14 stage numbers across both IAS officers and adjust official hearing baseline totals whenever verified revisions occur.',
         details: [
-          'Click "Modify Pipeline & Baselines" in the 6-Stage Pipeline view to update any number and save permanently.',
+          'Click "Modify Pipeline & Baselines" in the 7-Stage Pipeline view to update any number and save permanently.',
           'All numbers are persisted directly in durable server storage and never reset or reinitialised.',
         ],
         actionTab: 'pipeline',
-        actionLabel: 'Open 6-Stage Pipeline',
+        actionLabel: 'Open 7-Stage Pipeline',
         allowedFor: ['admin'],
       },
       {
@@ -115,13 +115,13 @@ const LEVEL_GUIDES: LevelGuide[] = [
     audience:
       '1. Mohd Suboor Khan, IAS · 2. Saksham Bhatia, IAS · 3. Amit Ghosh, BDO · 5. Subrata, BDMO (unless granted Editor access by Admin) · View-Only Users',
     accessPolicy:
-      'Direct sign-in from the portal dropdown. Full real-time visibility across all multicolor analytics charts, 6-stage pipeline progress, DEO shift targets, memo-numbered dispatch lots, archived case registry, and one-click multicolor Situation Report (SITREP) PDF/Excel exports with locked report dates.',
+      'Direct sign-in from the portal dropdown. Full real-time visibility across all multicolor analytics charts, 7-stage pipeline progress, DEO shift targets, memo-numbered dispatch lots, archived case registry, and one-click multicolor Situation Report (SITREP) PDF/Excel exports with locked report dates.',
     steps: [
       {
         code: '01',
         title: 'Monitor Multicolor Executive Analytics',
         summary:
-          'Track completed IAS hearing baselines alongside live 6-stage processing progress and visual charts.',
+          'Track completed IAS hearing baselines alongside live 7-stage processing progress and visual charts.',
         details: [
           `Default Mohd Suboor Khan, IAS baseline: ${IAS_BASELINES.suboor.attended.toLocaleString('en-IN')} Attended out of ${IAS_BASELINES.suboor.totalHeardScheduled.toLocaleString('en-IN')} Total Hearings.`,
           `Default Saksham Bhatia, IAS baseline: ${IAS_BASELINES.saksham.attended.toLocaleString('en-IN')} Attended out of ${IAS_BASELINES.saksham.totalHeardScheduled.toLocaleString('en-IN')} Total Hearings.`,
@@ -133,15 +133,15 @@ const LEVEL_GUIDES: LevelGuide[] = [
       },
       {
         code: '02',
-        title: 'Inspect the 6-Stage File Pipeline & Dispatch Lots',
+        title: 'Inspect the 7-Stage File Pipeline & Dispatch Lots',
         summary:
-          'Review exact stage-wise counts from Scanning through Forwarded to DM, Nadia and track every memo-numbered lot.',
+          'Review exact stage-wise counts from Scanning through Citizenship Granted and track every memo-numbered lot.',
         details: [
-          'Compare pending balances between consecutive stages to identify bottlenecks across SIB verification or Screening Cell desks.',
+          'Compare pending balances between consecutive stages to identify bottlenecks across SIB verification, Screening Cell, or DM Office desks.',
           'Inspect memo numbers, messenger names, file counts, and acknowledgement status across all stakeholder units.',
         ],
         actionTab: 'pipeline',
-        actionLabel: 'View 6-Stage Pipeline',
+        actionLabel: 'View 7-Stage Pipeline',
         allowedFor: ['admin', 'view', 'full'],
       },
       {
@@ -185,9 +185,9 @@ const LEVEL_GUIDES: LevelGuide[] = [
         code: '01',
         title: 'Schedule DEO Shifts & Separate Stage Targets',
         summary:
-          'Assign named DEOs to Morning, Evening, or Night shifts with separate Scanned, Uploaded, and Forwarded targets.',
+          'Assign named DEOs to Morning, Day, Evening, or Night shifts with separate Scanned, Uploaded, and Forwarded targets.',
         details: [
-          'Open DEO Shift Schedule to assign new duties or adjust active targets without altering the locked schedule date.',
+          'Open DEO Shift Schedule to assign new duties or modify scheduled dates and targets.',
           'DEO entries automatically increment the matching Scanned, Uploaded, and Forwarded columns in real time.',
         ],
         actionTab: 'deo-schedule',
@@ -215,18 +215,18 @@ const LEVEL_GUIDES: LevelGuide[] = [
     heading: 'DEO Operational Manual — Data Entry Operators (Scanning & Uploading)',
     audience: '6. DEO · Any newly created DEO operator profile',
     accessPolicy:
-      'Enter your DEO Full Name and choose your current Duty Shift (Morning / Evening / Night). DEOs can only enter Scanning and Uploading figures; Uploading automatically updates Forwarded to SIB with the exact same value.',
+      'Select your DEO Full Name and choose your current Duty Shift (Morning / Day / Evening / Night). DEOs can enter Scanning and Uploading figures and update Case Registry Attendance & Stage; Uploading automatically updates Forwarded to SIB with the exact same value.',
     steps: [
       {
         code: '01',
         title: 'Sign In With DEO Name & Duty Shift',
         summary:
-          'Select 6. DEO (or your named DEO profile) from the dropdown, confirm your full name, and pick Morning, Evening, or Night shift.',
+          'Select 6. DEO from the dropdown, pick your registered DEO Full Name, and choose Morning, Day, Evening, or Night shift.',
         details: [
-          'Morning Shift: 06:00 – 14:00 · Evening Shift: 14:00 – 22:00 · Night Shift: 22:00 – 06:00.',
+          'Morning: 6:00 AM – 9:00 AM (Current Date) · Day: 9:00 AM – 6:00 PM (Current Date) · Evening: 7:00 PM – 11:00 PM (Current Date) · Night: 11:00 PM Current Date – 5:00 AM Next Date.',
           'Your name and shift are automatically attached to every entry and synced directly into your assigned DEO Shift Schedule row.',
         ],
-        actionTab: 'deo-entry',
+        actionTab: 'deo-schedule',
         actionLabel: 'Open DEO Entry Desk',
         allowedFor: ['admin', 'deo', 'full'],
       },
@@ -239,7 +239,7 @@ const LEVEL_GUIDES: LevelGuide[] = [
           'Choose the correct IAS Officer lot, select "1. Scanning", enter the file count, and submit.',
           'Each submission adds cumulatively to saved totals and immediately reflects across the DEO Schedule, Pipeline, and SITREP reports.',
         ],
-        actionTab: 'deo-entry',
+        actionTab: 'deo-schedule',
         actionLabel: 'Go to Scanning Entry',
         allowedFor: ['admin', 'deo', 'full'],
       },
@@ -252,7 +252,7 @@ const LEVEL_GUIDES: LevelGuide[] = [
           'Select "2. Uploading (+ Auto Forwarded to SIB)", choose the IAS Officer lot, and submit the uploaded count.',
           'Both Stage 2 (Uploading) and Stage 3 (Forwarded to SIB) — plus your DEO Schedule Uploaded & Forwarded columns — increment together automatically.',
         ],
-        actionTab: 'deo-entry',
+        actionTab: 'deo-schedule',
         actionLabel: 'Go to Uploading Entry',
         allowedFor: ['admin', 'deo', 'full'],
       },

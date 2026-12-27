@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { buildCallingDeskStandaloneHtml } from './src/lib/callingDeskStandaloneHtml.ts';
 
 dotenv.config();
 
@@ -28,7 +30,7 @@ type BuiltInAccountId =
 type LoginAccountId = BuiltInAccountId | (string & {});
 
 type AccessLevel = 'admin' | 'full' | 'view' | 'deo';
-type ShiftName = 'Morning' | 'Evening' | 'Night';
+type ShiftName = 'Morning' | 'Day' | 'Evening' | 'Night';
 type StakeholderUnit = 'BDO Desk' | 'IAS Nodal' | 'SIB Office' | 'Screening Cell' | 'DM Office Nadia';
 type IasOfficerKey = 'suboor' | 'saksham';
 type LotOfficerKey = 'suboor' | 'saksham' | 'combined';
@@ -184,7 +186,7 @@ const VALID_UNITS = new Set<StakeholderUnit>([
   'Screening Cell',
   'DM Office Nadia',
 ]);
-const VALID_SHIFTS = new Set<ShiftName>(['Morning', 'Evening', 'Night']);
+const VALID_SHIFTS = new Set<ShiftName>(['Morning', 'Day', 'Evening', 'Night']);
 const VALID_STAGES = new Set<PipelineStageKey>([
   'scanning',
   'uploading',
@@ -262,12 +264,14 @@ interface OperationalDataStore {
     suboorSibInvestigated: number;
     suboorScreening: number;
     suboorForwardedDm: number;
+    suboorCitizenshipGranted: number;
     sakshamScanning: number;
     sakshamUploading: number;
     sakshamForwardedSib: number;
     sakshamSibInvestigated: number;
     sakshamScreening: number;
     sakshamForwardedDm: number;
+    sakshamCitizenshipGranted: number;
     lastUpdatedBy: string;
     lastUpdatedUnit: StakeholderUnit;
     updatedAtIso: string;
@@ -276,8 +280,32 @@ interface OperationalDataStore {
   shiftLogs: Record<string, unknown>[];
   handovers: Record<string, unknown>[];
   deoSchedules: Record<string, unknown>[];
+  deoAttendance: Record<string, unknown>[];
+  morningSnapshots: MorningSnapshotRecord[];
+  hiddenNavTabs: string[];
   excelImports: Record<string, unknown>[];
   caseRecords: (Record<string, unknown> & { iasOfficer: IasOfficerKey })[];
+}
+
+interface MorningSnapshotRecord {
+  id: string;
+  deskId: string;
+  snapshotDate: string;
+  shiftLabel: string;
+  suboorScanning: number;
+  suboorUploading: number;
+  suboorForwardedSib: number;
+  suboorForwardedDm: number;
+  suboorCitizenshipGranted: number;
+  sakshamScanning: number;
+  sakshamUploading: number;
+  sakshamForwardedSib: number;
+  sakshamForwardedDm: number;
+  sakshamCitizenshipGranted: number;
+  capturedBy: string;
+  capturedAtIso: string;
+  source: 'auto_baseline' | 'auto_morning' | 'manual';
+  remarks: string;
 }
 
 interface AuthSecretsStore {
@@ -354,8 +382,9 @@ const LEGACY_STORE_PATH = path.resolve(SECRETS_DIR, 'portal-store.json');
 
 function getClockShift(): ShiftName {
   const h = new Date().getHours();
-  if (h >= 6 && h < 14) return 'Morning';
-  if (h >= 14 && h < 22) return 'Evening';
+  if (h >= 6 && h < 9) return 'Morning';
+  if (h >= 9 && h < 18) return 'Day';
+  if (h >= 18 && h < 23) return 'Evening';
   return 'Night';
 }
 
@@ -397,12 +426,14 @@ function createBaselineFallbackStructure(): OperationalDataStore {
       suboorSibInvestigated: 0,
       suboorScreening: 0,
       suboorForwardedDm: 0,
+      suboorCitizenshipGranted: 0,
       sakshamScanning: 0,
       sakshamUploading: 0,
       sakshamForwardedSib: 0,
       sakshamSibInvestigated: 0,
       sakshamScreening: 0,
       sakshamForwardedDm: 0,
+      sakshamCitizenshipGranted: 0,
       lastUpdatedBy: 'System Baseline',
       lastUpdatedUnit: 'BDO Desk',
       updatedAtIso: nowIso,
@@ -411,9 +442,99 @@ function createBaselineFallbackStructure(): OperationalDataStore {
     shiftLogs: [],
     handovers: [],
     deoSchedules: [],
+    deoAttendance: [],
+    morningSnapshots: [],
+    hiddenNavTabs: [],
     excelImports: [],
     caseRecords: [],
   };
+}
+
+const VALID_MANAGEABLE_NAV_TABS = new Set<string>([
+  'overview',
+  'deo-schedule',
+  'deo-attendance',
+  'pipeline',
+  'dispatch',
+  'shifts',
+  'excel',
+  'daily-increment',
+  'sitrep',
+  'manual',
+]);
+
+function sanitizeHiddenNavTabs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_MANAGEABLE_NAV_TABS.has(item)) {
+      unique.add(item);
+    }
+  }
+  return Array.from(unique);
+}
+
+const INITIAL_MORNING_BASELINE_DATE = '2026-12-09';
+
+function getIstDateAndHour(date: Date = new Date()): { isoDate: string; hour: number } {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+    const y = get('year');
+    const m = get('month');
+    const d = get('day');
+    const h = Number(get('hour'));
+    if (y && m && d && Number.isFinite(h)) {
+      return { isoDate: `${y}-${m}-${d}`, hour: h };
+    }
+  } catch {
+    // Fallback to UTC+5:30 offset math
+  }
+  const ist = new Date(date.getTime() + 330 * 60 * 1000);
+  const y = ist.getUTCFullYear();
+  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(ist.getUTCDate()).padStart(2, '0');
+  return { isoDate: `${y}-${m}-${d}`, hour: ist.getUTCHours() };
+}
+
+function createMorningSnapshotFromDesk(
+  snapshotDate: string,
+  desk: OperationalDataStore['desk'],
+  capturedBy: string,
+  source: MorningSnapshotRecord['source'],
+  remarks: string
+): MorningSnapshotRecord {
+  return {
+    id: `msnap_${snapshotDate.replace(/-/g, '')}_${crypto.randomBytes(3).toString('hex')}`,
+    deskId: DESK_ID,
+    snapshotDate,
+    shiftLabel: 'Morning Shift Start (6:00 AM)',
+    suboorScanning: Math.max(0, Number(desk.suboorScanning) || 0),
+    suboorUploading: Math.max(0, Number(desk.suboorUploading) || 0),
+    suboorForwardedSib: Math.max(0, Number(desk.suboorForwardedSib) || 0),
+    suboorForwardedDm: Math.max(0, Number(desk.suboorForwardedDm) || 0),
+    suboorCitizenshipGranted: Math.max(0, Number(desk.suboorCitizenshipGranted) || 0),
+    sakshamScanning: Math.max(0, Number(desk.sakshamScanning) || 0),
+    sakshamUploading: Math.max(0, Number(desk.sakshamUploading) || 0),
+    sakshamForwardedSib: Math.max(0, Number(desk.sakshamForwardedSib) || 0),
+    sakshamForwardedDm: Math.max(0, Number(desk.sakshamForwardedDm) || 0),
+    sakshamCitizenshipGranted: Math.max(0, Number(desk.sakshamCitizenshipGranted) || 0),
+    capturedBy,
+    capturedAtIso: new Date().toISOString(),
+    source,
+    remarks,
+  };
+}
+
+function sortMorningSnapshots(list: MorningSnapshotRecord[]): MorningSnapshotRecord[] {
+  return [...list].sort((a, b) => a.snapshotDate.localeCompare(b.snapshotDate));
 }
 
 function loadStore(): PersistentStore {
@@ -484,6 +605,52 @@ function loadStore(): PersistentStore {
         : fallback.desk.reportDate,
   };
 
+  const loadedMorningSnapshots: MorningSnapshotRecord[] = Array.isArray(opData.morningSnapshots)
+    ? opData.morningSnapshots
+        .filter((s) => s && typeof s.snapshotDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.snapshotDate))
+        .map((s) => ({
+          id: typeof s.id === 'string' && s.id ? s.id : makeId('msnap'),
+          deskId: DESK_ID,
+          snapshotDate: s.snapshotDate,
+          shiftLabel:
+            typeof s.shiftLabel === 'string' && s.shiftLabel.trim()
+              ? s.shiftLabel.trim()
+              : 'Morning Shift Start (6:00 AM)',
+          suboorScanning: Math.max(0, Number(s.suboorScanning) || 0),
+          suboorUploading: Math.max(0, Number(s.suboorUploading) || 0),
+          suboorForwardedSib: Math.max(0, Number(s.suboorForwardedSib) || 0),
+          suboorForwardedDm: Math.max(0, Number(s.suboorForwardedDm) || 0),
+          suboorCitizenshipGranted: Math.max(0, Number(s.suboorCitizenshipGranted) || 0),
+          sakshamScanning: Math.max(0, Number(s.sakshamScanning) || 0),
+          sakshamUploading: Math.max(0, Number(s.sakshamUploading) || 0),
+          sakshamForwardedSib: Math.max(0, Number(s.sakshamForwardedSib) || 0),
+          sakshamForwardedDm: Math.max(0, Number(s.sakshamForwardedDm) || 0),
+          sakshamCitizenshipGranted: Math.max(0, Number(s.sakshamCitizenshipGranted) || 0),
+          capturedBy: typeof s.capturedBy === 'string' && s.capturedBy ? s.capturedBy : 'System Baseline',
+          capturedAtIso:
+            typeof s.capturedAtIso === 'string' && s.capturedAtIso
+              ? s.capturedAtIso
+              : new Date().toISOString(),
+          source:
+            s.source === 'auto_baseline' || s.source === 'auto_morning' || s.source === 'manual'
+              ? s.source
+              : 'manual',
+          remarks: typeof s.remarks === 'string' ? s.remarks : '',
+        }))
+    : [];
+
+  if (loadedMorningSnapshots.length === 0) {
+    loadedMorningSnapshots.push(
+      createMorningSnapshotFromDesk(
+        INITIAL_MORNING_BASELINE_DATE,
+        mergedDesk,
+        'System Baseline (Current Report)',
+        'auto_baseline',
+        'Initial Morning Shift Started Report (09-12-2026) captured from current live report.'
+      )
+    );
+  }
+
   return {
     passwords,
     portalUrl: normalizePortalUrlConfig(opData.portalUrl),
@@ -495,6 +662,9 @@ function loadStore(): PersistentStore {
     shiftLogs: Array.isArray(opData.shiftLogs) ? opData.shiftLogs : [],
     handovers: Array.isArray(opData.handovers) ? opData.handovers : [],
     deoSchedules: Array.isArray(opData.deoSchedules) ? opData.deoSchedules : [],
+    deoAttendance: Array.isArray(opData.deoAttendance) ? opData.deoAttendance : [],
+    morningSnapshots: sortMorningSnapshots(loadedMorningSnapshots),
+    hiddenNavTabs: sanitizeHiddenNavTabs(opData.hiddenNavTabs),
     excelImports: Array.isArray(opData.excelImports) ? opData.excelImports : [],
     caseRecords: Array.isArray(opData.caseRecords) ? opData.caseRecords : [],
   };
@@ -514,12 +684,57 @@ function saveStore() {
     shiftLogs: store.shiftLogs,
     handovers: store.handovers,
     deoSchedules: store.deoSchedules,
+    deoAttendance: store.deoAttendance,
+    morningSnapshots: sortMorningSnapshots(store.morningSnapshots),
+    hiddenNavTabs: sanitizeHiddenNavTabs(store.hiddenNavTabs),
     excelImports: store.excelImports,
     caseRecords: store.caseRecords,
   };
   const tmpPath = `${DESK_DATA_PATH}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8' });
   fs.renameSync(tmpPath, DESK_DATA_PATH);
+}
+
+// Automatically lock a new morning starting snapshot when a new day's Morning Shift (6:00 AM IST) begins
+// without ever overwriting an existing date's snapshot.
+function ensureDailyMorningSnapshot(persistIfChanged: boolean): boolean {
+  let changed = false;
+
+  if (store.morningSnapshots.length === 0) {
+    store.morningSnapshots.push(
+      createMorningSnapshotFromDesk(
+        INITIAL_MORNING_BASELINE_DATE,
+        store.desk,
+        'System Baseline (Current Report)',
+        'auto_baseline',
+        'Initial Morning Shift Started Report (09-12-2026) captured from current live report.'
+      )
+    );
+    changed = true;
+  }
+
+  const { isoDate: todayIst, hour: istHour } = getIstDateAndHour();
+  if (todayIst > INITIAL_MORNING_BASELINE_DATE && istHour >= 6) {
+    const existsForToday = store.morningSnapshots.some((s) => s.snapshotDate === todayIst);
+    if (!existsForToday) {
+      store.morningSnapshots.push(
+        createMorningSnapshotFromDesk(
+          todayIst,
+          store.desk,
+          'System Auto-Capture (Morning Shift Start)',
+          'auto_morning',
+          `Auto-captured at Morning Shift start (6:00 AM IST window) on ${todayIst}.`
+        )
+      );
+      store.morningSnapshots = sortMorningSnapshots(store.morningSnapshots);
+      changed = true;
+      if (persistIfChanged) {
+        saveStore();
+      }
+    }
+  }
+
+  return changed;
 }
 
 // Never reinitialise or overwrite an existing database file on server startup.
@@ -742,6 +957,19 @@ function normalizeDeoScheduleRecord(raw: Record<string, unknown>) {
   };
 }
 
+function getActiveDeoRoster() {
+  return getAllAccounts()
+    .filter((acc) => acc.isActive && acc.accessLevel === 'deo' && acc.id !== 'deo')
+    .map((acc) => ({
+      id: acc.id,
+      displayName: acc.displayName,
+      roleTitle: acc.roleTitle,
+      requiresPassword: acc.requiresPassword,
+      contactPhone: acc.contactPhone ?? '',
+      notes: acc.notes ?? '',
+    }));
+}
+
 function buildPublicSnapshot() {
   return {
     desk: store.desk,
@@ -749,9 +977,13 @@ function buildPublicSnapshot() {
     shiftLogs: store.shiftLogs,
     handovers: store.handovers,
     deoSchedules: store.deoSchedules.map(normalizeDeoScheduleRecord),
+    deoAttendance: store.deoAttendance,
+    morningSnapshots: sortMorningSnapshots(store.morningSnapshots),
     excelImports: store.excelImports,
     archivedRecordTotal: store.caseRecords.length,
     portalUrl: store.portalUrl,
+    deoRoster: getActiveDeoRoster(),
+    hiddenNavTabs: sanitizeHiddenNavTabs(store.hiddenNavTabs),
   };
 }
 
@@ -921,6 +1153,12 @@ async function startServer() {
     next();
   });
   app.use(express.json({ limit: '12mb' }));
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
 
   // =========================================================================
   // Auth & Admin-Only User Management API
@@ -933,6 +1171,7 @@ async function startServer() {
       adminConfigured,
       envAdminSet,
       portalUrl: store.portalUrl,
+      deoRoster: getActiveDeoRoster(),
       accounts: getAllAccounts()
         .filter((acc) => acc.isActive)
         .map((acc) => ({
@@ -1018,25 +1257,47 @@ async function startServer() {
   app.post('/api/auth/login', (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const accountId = cleanStr(req.body?.accountId, 80) as LoginAccountId;
+    const deoAccountId = cleanStr(req.body?.deoAccountId, 80) as LoginAccountId;
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const deoName = cleanStr(req.body?.deoName, 80);
     const deoShift = cleanStr(req.body?.deoShift, 20) as ShiftName;
 
-    const acc = getAllAccounts().find((a) => a.id === accountId && a.isActive);
+    const allActive = getAllAccounts().filter((a) => a.isActive);
+    let acc = allActive.find((a) => a.id === accountId);
     if (!acc) {
       res.status(400).json({ error: 'Please select a valid active user profile from the dropdown.' });
       return;
     }
 
     if (acc.accessLevel === 'deo') {
-      const effectiveDeoName = acc.id === 'deo' ? deoName : deoName || acc.displayName;
-      if (effectiveDeoName.length < 2) {
-        res.status(400).json({ error: 'Please enter the DEO name before entering the portal.' });
+      if (!VALID_SHIFTS.has(deoShift)) {
+        res.status(400).json({ error: 'Please select your duty shift (Morning, Day, Evening, or Night).' });
         return;
       }
-      if (!VALID_SHIFTS.has(deoShift)) {
-        res.status(400).json({ error: 'Please select your duty shift (Morning, Evening, or Night).' });
-        return;
+
+      if (acc.id === 'deo') {
+        const registeredDeos = allActive.filter((a) => a.accessLevel === 'deo' && a.id !== 'deo');
+        if (registeredDeos.length === 0) {
+          res.status(400).json({
+            error:
+              'No DEO profiles have been entered yet. Ask Prokash Barman, Admin to register DEOs in User Management.',
+          });
+          return;
+        }
+        const matchedDeo =
+          (deoAccountId ? registeredDeos.find((d) => d.id === deoAccountId) : undefined) ??
+          (deoName
+            ? registeredDeos.find(
+                (d) => d.displayName.trim().toLowerCase() === deoName.trim().toLowerCase()
+              )
+            : undefined);
+        if (!matchedDeo) {
+          res.status(400).json({
+            error: 'Please select a registered DEO Full Name from the dropdown.',
+          });
+          return;
+        }
+        acc = matchedDeo;
       }
     }
 
@@ -1083,19 +1344,18 @@ async function startServer() {
       clearLoginFailures(clientIp);
     }
 
-    const effectiveDeoName =
-      acc.accessLevel === 'deo' ? (acc.id === 'deo' ? deoName : deoName || acc.displayName) : undefined;
+    const effectiveDeoName = acc.accessLevel === 'deo' ? acc.displayName : undefined;
 
     const sessionData: Omit<SessionPayload, 'exp'> = {
       accountId: acc.id,
-      displayName: acc.id === 'deo' && effectiveDeoName ? effectiveDeoName : acc.displayName,
+      displayName: acc.displayName,
       roleTitle: acc.roleTitle,
       accessLevel: acc.accessLevel,
       unit: acc.defaultUnit,
       ...(acc.accessLevel === 'deo' ? { deoName: effectiveDeoName, deoShift } : {}),
     };
     const token = signSessionToken(sessionData);
-    res.json({ token, session: sessionData });
+    res.json({ token, session: sessionData, snapshot: buildPublicSnapshot() });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
@@ -1187,6 +1447,7 @@ async function startServer() {
       };
     }
     saveStore();
+    broadcastSnapshot();
 
     const createdAcc = getAllAccounts().find((a) => a.id === id)!;
     res.json({
@@ -1338,11 +1599,25 @@ async function startServer() {
     }
 
     saveStore();
+    broadcastSnapshot();
     const updatedAcc = getAllAccounts().find((a) => a.id === id)!;
     res.json({
       ok: true,
       account: toAccountStatusRow(updatedAcc, Boolean(getEnvAdminPassword())),
     });
+  });
+
+  // Admin-Only Menu Tab Visibility Control (User Management is always locked visible)
+  app.put('/api/admin/menu-visibility', requireAuth, requireAdminOnly, (req: AuthedRequest, res) => {
+    if (!Array.isArray(req.body?.hiddenNavTabs)) {
+      res.status(400).json({ error: 'hiddenNavTabs must be an array of menu tab IDs.' });
+      return;
+    }
+    store.hiddenNavTabs = sanitizeHiddenNavTabs(req.body.hiddenNavTabs);
+    saveStore();
+    const snapshot = buildPublicSnapshot();
+    broadcastSnapshot();
+    res.json({ ok: true, hiddenNavTabs: store.hiddenNavTabs, snapshot });
   });
 
   // Password Update (Prokash Barman, Admin ONLY)
@@ -1384,6 +1659,7 @@ async function startServer() {
   // Live Desk State & Authenticated SSE Stream
   // =========================================================================
   app.get('/api/desk/state', requireAuth, (_req, res) => {
+    ensureDailyMorningSnapshot(true);
     res.json(buildPublicSnapshot());
   });
 
@@ -1454,14 +1730,22 @@ async function startServer() {
         ? session.deoName || session.displayName
         : cleanStr(req.body?.deoName, 80) || session.displayName;
 
+    ensureDailyMorningSnapshot(false);
+
     const nowIso = new Date().toISOString();
     const stageField = getStageField(iasOfficer, stage);
-    (store.desk[stageField] as number) = Math.min(200000, (store.desk[stageField] as number) + filesProcessed);
+    (store.desk[stageField] as number) = Math.min(
+      200000,
+      Math.max(0, Number(store.desk[stageField]) || 0) + filesProcessed
+    );
 
     let autoForwardedSib = false;
     if (stage === 'uploading') {
       const sibField = getStageField(iasOfficer, 'forwarded_sib');
-      (store.desk[sibField] as number) = Math.min(200000, (store.desk[sibField] as number) + filesProcessed);
+      (store.desk[sibField] as number) = Math.min(
+        200000,
+        Math.max(0, Number(store.desk[sibField]) || 0) + filesProcessed
+      );
       autoForwardedSib = true;
     }
 
@@ -1493,8 +1777,13 @@ async function startServer() {
     const normalizeName = (val: unknown) =>
       typeof val === 'string' ? val.trim().replace(/\s+/g, ' ').toLowerCase() : '';
     const targetName = normalizeName(deoName);
+    const requestedScheduleId = cleanStr(req.body?.scheduleId, 80);
 
     const findBestSchedule = () => {
+      if (requestedScheduleId) {
+        const direct = store.deoSchedules.find((s) => s.id === requestedScheduleId);
+        if (direct) return direct;
+      }
       const byName = store.deoSchedules.filter((s) => normalizeName(s.deoName) === targetName);
       if (byName.length === 0) return null;
       return (
@@ -1591,6 +1880,7 @@ async function startServer() {
       return;
     }
 
+    ensureDailyMorningSnapshot(false);
     const nowIso = new Date().toISOString();
     const field = getStageField(iasOfficer, stage);
     (store.desk[field] as number) = Math.min(200000, (store.desk[field] as number) + filesProcessed);
@@ -1737,17 +2027,20 @@ async function startServer() {
       'sakshamForwardedDm',
     ] as const;
 
+    const isAdminUser = session.accountId === 'prokash_admin' && session.accessLevel === 'admin';
+    ensureDailyMorningSnapshot(false);
     for (const f of fields) {
       const parsed = cleanInt(req.body?.counts?.[f], 0, 200000);
       if (parsed === null) {
         res.status(400).json({ error: `Invalid numeric value for ${f}.` });
         return;
       }
-      store.desk[f] = parsed;
+      // Strictly prevent any non-admin from reducing or zeroing out existing saved figures
+      store.desk[f] = isAdminUser ? parsed : Math.max(store.desk[f], parsed);
     }
 
     // Only Prokash Barman, Admin can modify IAS Hearing Baselines
-    if (req.body?.baselines && session.accountId === 'prokash_admin' && session.accessLevel === 'admin') {
+    if (req.body?.baselines && isAdminUser) {
       const baselineFields = [
         'suboorBaselineTotal',
         'suboorBaselineAttended',
@@ -1774,6 +2067,438 @@ async function startServer() {
     const snapshot = buildPublicSnapshot();
     broadcastSnapshot();
     res.json({ ok: true, desk: store.desk, snapshot });
+  });
+
+  // Admin-Only Full Database Backup Export (excludes password hashes)
+  app.get('/api/desk/backup', requireAuth, requireAdminOnly, (_req, res) => {
+    res.json({
+      exportedAtIso: new Date().toISOString(),
+      deskId: DESK_ID,
+      portalTitle: PORTAL_TITLE,
+      desk: store.desk,
+      customUsers: store.customUsers,
+      userOverrides: store.userOverrides,
+      dispatchLots: store.dispatchLots,
+      shiftLogs: store.shiftLogs,
+      handovers: store.handovers,
+      deoSchedules: store.deoSchedules,
+      deoAttendance: store.deoAttendance,
+      morningSnapshots: sortMorningSnapshots(store.morningSnapshots),
+      hiddenNavTabs: sanitizeHiddenNavTabs(store.hiddenNavTabs),
+      excelImports: store.excelImports,
+      caseRecords: store.caseRecords,
+    });
+  });
+
+  // Admin-Only Database Backup Restore (merges/restores operational & user data without touching Admin password or URL)
+  app.post('/api/desk/restore-backup', requireAuth, requireAdminOnly, (req: AuthedRequest, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || !body.desk || typeof body.desk !== 'object') {
+      res.status(400).json({ error: 'Invalid backup file. Expected a CAA Monitoring System backup JSON.' });
+      return;
+    }
+
+    const numericDeskKeys = [
+      'suboorBaselineTotal',
+      'suboorBaselineAttended',
+      'sakshamBaselineTotal',
+      'sakshamBaselineAttended',
+      'suboorScanning',
+      'suboorUploading',
+      'suboorForwardedSib',
+      'suboorSibInvestigated',
+      'suboorScreening',
+      'suboorForwardedDm',
+      'sakshamScanning',
+      'sakshamUploading',
+      'sakshamForwardedSib',
+      'sakshamSibInvestigated',
+      'sakshamScreening',
+      'sakshamForwardedDm',
+    ] as const;
+
+    for (const k of numericDeskKeys) {
+      if (body.desk[k] !== undefined) {
+        const val = cleanInt(body.desk[k], 0, 200000);
+        if (val === null) {
+          res.status(400).json({ error: `Invalid numeric value for ${k} in backup.` });
+          return;
+        }
+        store.desk[k] = val;
+      }
+    }
+
+    if (typeof body.desk.reportDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.desk.reportDate)) {
+      store.desk.reportDate = body.desk.reportDate;
+    }
+    if (typeof body.desk.activeShift === 'string' && VALID_SHIFTS.has(body.desk.activeShift as ShiftName)) {
+      store.desk.activeShift = body.desk.activeShift as ShiftName;
+    }
+    if (Array.isArray(body.customUsers)) {
+      store.customUsers = body.customUsers.slice(0, 500) as CustomUserRecord[];
+    }
+    if (body.userOverrides && typeof body.userOverrides === 'object' && !Array.isArray(body.userOverrides)) {
+      store.userOverrides = body.userOverrides as Partial<Record<LoginAccountId, UserProfileOverride>>;
+    }
+    if (Array.isArray(body.dispatchLots)) {
+      store.dispatchLots = body.dispatchLots.slice(0, 5000);
+    }
+    if (Array.isArray(body.shiftLogs)) {
+      store.shiftLogs = body.shiftLogs.slice(0, 10000);
+    }
+    if (Array.isArray(body.handovers)) {
+      store.handovers = body.handovers.slice(0, 5000);
+    }
+    if (Array.isArray(body.deoSchedules)) {
+      store.deoSchedules = body.deoSchedules.slice(0, 5000);
+    }
+    if (Array.isArray(body.deoAttendance)) {
+      store.deoAttendance = body.deoAttendance.slice(0, 10000);
+    }
+    if (Array.isArray(body.morningSnapshots)) {
+      store.morningSnapshots = sortMorningSnapshots(
+        (body.morningSnapshots as MorningSnapshotRecord[])
+          .filter((s) => s && typeof s.snapshotDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.snapshotDate))
+          .slice(0, 1000)
+      );
+    }
+    if (Array.isArray(body.hiddenNavTabs)) {
+      store.hiddenNavTabs = sanitizeHiddenNavTabs(body.hiddenNavTabs);
+    }
+    if (store.morningSnapshots.length === 0) {
+      store.morningSnapshots = [
+        createMorningSnapshotFromDesk(
+          INITIAL_MORNING_BASELINE_DATE,
+          store.desk,
+          `${req.session!.displayName} (Backup Baseline)`,
+          'auto_baseline',
+          'Initial Morning Shift Started Report (09-12-2026) initialized from restored backup.'
+        ),
+      ];
+    }
+    if (Array.isArray(body.excelImports)) {
+      store.excelImports = body.excelImports.slice(0, 2000);
+    }
+    if (Array.isArray(body.caseRecords)) {
+      store.caseRecords = body.caseRecords.slice(0, 30000);
+    }
+
+    store.desk.lastUpdatedBy = `${req.session!.displayName} (Backup Restore)`;
+    store.desk.updatedAtIso = new Date().toISOString();
+    saveStore();
+    const snapshot = buildPublicSnapshot();
+    broadcastSnapshot();
+    res.json({ ok: true, snapshot });
+  });
+
+  // =========================================================================
+  // Morning-to-Morning Daily Increment Snapshot Endpoints
+  // =========================================================================
+  app.post('/api/desk/morning-snapshots', requireAuth, requireEditorAccess, (req: AuthedRequest, res) => {
+    const session = req.session!;
+    const isSuperAdmin =
+      session.accountId === 'prokash_admin' && session.accessLevel === 'admin';
+    const snapshotDate = cleanStr(req.body?.snapshotDate, 20) || getIstDateAndHour().isoDate;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(snapshotDate)) {
+      res.status(400).json({ error: 'Valid snapshot date (YYYY-MM-DD) is required.' });
+      return;
+    }
+
+    const useLiveDesk = req.body?.useLiveDesk !== false;
+    const overwrite = Boolean(req.body?.overwrite);
+    const remarks = cleanStr(req.body?.remarks, 300);
+
+    const existingIdx = store.morningSnapshots.findIndex((s) => s.snapshotDate === snapshotDate);
+    if (existingIdx !== -1 && !overwrite) {
+      res.status(409).json({
+        error: `A Morning Shift Starting snapshot already exists for ${snapshotDate}. Enable overwrite or edit it from Admin.`,
+      });
+      return;
+    }
+    if (existingIdx !== -1 && overwrite && !isSuperAdmin) {
+      res.status(403).json({
+        error: 'Only Super Admin (Prokash Barman) can overwrite an existing morning snapshot.',
+      });
+      return;
+    }
+
+    const suboorScanning = useLiveDesk
+      ? store.desk.suboorScanning
+      : cleanInt(req.body?.suboorScanning, 0, 200000);
+    const suboorUploading = useLiveDesk
+      ? store.desk.suboorUploading
+      : cleanInt(req.body?.suboorUploading, 0, 200000);
+    const suboorForwardedSib = useLiveDesk
+      ? store.desk.suboorForwardedSib
+      : cleanInt(req.body?.suboorForwardedSib, 0, 200000);
+    const suboorForwardedDm = useLiveDesk
+      ? store.desk.suboorForwardedDm
+      : req.body?.suboorForwardedDm !== undefined
+      ? cleanInt(req.body?.suboorForwardedDm, 0, 200000)
+      : store.desk.suboorForwardedDm;
+    const suboorCitizenshipGranted = useLiveDesk
+      ? store.desk.suboorCitizenshipGranted
+      : req.body?.suboorCitizenshipGranted !== undefined
+      ? cleanInt(req.body?.suboorCitizenshipGranted, 0, 200000)
+      : store.desk.suboorCitizenshipGranted;
+    const sakshamScanning = useLiveDesk
+      ? store.desk.sakshamScanning
+      : cleanInt(req.body?.sakshamScanning, 0, 200000);
+    const sakshamUploading = useLiveDesk
+      ? store.desk.sakshamUploading
+      : cleanInt(req.body?.sakshamUploading, 0, 200000);
+    const sakshamForwardedSib = useLiveDesk
+      ? store.desk.sakshamForwardedSib
+      : cleanInt(req.body?.sakshamForwardedSib, 0, 200000);
+    const sakshamForwardedDm = useLiveDesk
+      ? store.desk.sakshamForwardedDm
+      : req.body?.sakshamForwardedDm !== undefined
+      ? cleanInt(req.body?.sakshamForwardedDm, 0, 200000)
+      : store.desk.sakshamForwardedDm;
+    const sakshamCitizenshipGranted = useLiveDesk
+      ? store.desk.sakshamCitizenshipGranted
+      : req.body?.sakshamCitizenshipGranted !== undefined
+      ? cleanInt(req.body?.sakshamCitizenshipGranted, 0, 200000)
+      : store.desk.sakshamCitizenshipGranted;
+
+    if (
+      suboorScanning === null ||
+      suboorUploading === null ||
+      suboorForwardedSib === null ||
+      suboorForwardedDm === null ||
+      suboorCitizenshipGranted === null ||
+      sakshamScanning === null ||
+      sakshamUploading === null ||
+      sakshamForwardedSib === null ||
+      sakshamForwardedDm === null ||
+      sakshamCitizenshipGranted === null
+    ) {
+      res.status(400).json({ error: 'Valid non-negative numbers are required for Scanning, Uploading, SIB, DM Forwarding, and Citizenship Granted.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: MorningSnapshotRecord = {
+      id: existingIdx !== -1 ? store.morningSnapshots[existingIdx].id : makeId('msnap'),
+      deskId: DESK_ID,
+      snapshotDate,
+      shiftLabel: 'Morning Shift Start (6:00 AM)',
+      suboorScanning,
+      suboorUploading,
+      suboorForwardedSib,
+      suboorForwardedDm,
+      suboorCitizenshipGranted,
+      sakshamScanning,
+      sakshamUploading,
+      sakshamForwardedSib,
+      sakshamForwardedDm,
+      sakshamCitizenshipGranted,
+      capturedBy: session.displayName,
+      capturedAtIso: nowIso,
+      source: 'manual',
+      remarks:
+        remarks ||
+        (useLiveDesk
+          ? `Morning Shift Starting snapshot captured from live report by ${session.displayName}.`
+          : `Morning Shift Starting snapshot recorded by ${session.displayName}.`),
+    };
+
+    if (existingIdx !== -1) {
+      store.morningSnapshots[existingIdx] = record;
+    } else {
+      store.morningSnapshots.push(record);
+    }
+    store.morningSnapshots = sortMorningSnapshots(store.morningSnapshots);
+    saveStore();
+    const snapshot = buildPublicSnapshot();
+    broadcastSnapshot();
+    res.json({ ok: true, morningSnapshot: record, snapshot });
+  });
+
+  app.patch('/api/desk/morning-snapshots/:id', requireAuth, requireAdminOnly, (req: AuthedRequest, res) => {
+    const id = cleanStr(req.params.id, 80);
+    const idx = store.morningSnapshots.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Morning snapshot not found.' });
+      return;
+    }
+
+    const prev = store.morningSnapshots[idx];
+    const nextDate =
+      typeof req.body?.snapshotDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.snapshotDate.trim())
+        ? req.body.snapshotDate.trim()
+        : prev.snapshotDate;
+
+    const conflict = store.morningSnapshots.some((s, i) => i !== idx && s.snapshotDate === nextDate);
+    if (conflict) {
+      res.status(409).json({ error: `Another morning snapshot already exists for ${nextDate}.` });
+      return;
+    }
+
+    const numKeys = [
+      'suboorScanning',
+      'suboorUploading',
+      'suboorForwardedSib',
+      'suboorForwardedDm',
+      'suboorCitizenshipGranted',
+      'sakshamScanning',
+      'sakshamUploading',
+      'sakshamForwardedSib',
+      'sakshamForwardedDm',
+      'sakshamCitizenshipGranted',
+    ] as const;
+
+    const updated: MorningSnapshotRecord = {
+      ...prev,
+      snapshotDate: nextDate,
+      remarks:
+        typeof req.body?.remarks === 'string' ? cleanStr(req.body.remarks, 300) : prev.remarks,
+      capturedBy: `${req.session!.displayName} (Edited)`,
+      capturedAtIso: new Date().toISOString(),
+      source: 'manual',
+    };
+
+    for (const k of numKeys) {
+      if (req.body?.[k] !== undefined) {
+        const val = cleanInt(req.body[k], 0, 200000);
+        if (val === null) {
+          res.status(400).json({ error: `Invalid numeric value for ${k}.` });
+          return;
+        }
+        updated[k] = val;
+      }
+    }
+
+    store.morningSnapshots[idx] = updated;
+    store.morningSnapshots = sortMorningSnapshots(store.morningSnapshots);
+    saveStore();
+    const snapshot = buildPublicSnapshot();
+    broadcastSnapshot();
+    res.json({ ok: true, morningSnapshot: updated, snapshot });
+  });
+
+  app.delete('/api/desk/morning-snapshots/:id', requireAuth, requireAdminOnly, (req: AuthedRequest, res) => {
+    const id = cleanStr(req.params.id, 80);
+    const idx = store.morningSnapshots.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Morning snapshot not found.' });
+      return;
+    }
+    if (store.morningSnapshots.length <= 1) {
+      res.status(400).json({
+        error: 'At least one Morning Shift Starting baseline snapshot must remain in the register.',
+      });
+      return;
+    }
+    store.morningSnapshots.splice(idx, 1);
+    saveStore();
+    const snapshot = buildPublicSnapshot();
+    broadcastSnapshot();
+    res.json({ ok: true, snapshot });
+  });
+
+  // DEO Shift Attendance Check-In (server-authoritative timestamp)
+  app.post('/api/desk/deo-attendance/check-in', requireAuth, requireDeoOrEditorAccess, (req: AuthedRequest, res) => {
+    const session = req.session!;
+    const isDeoSession = session.accessLevel === 'deo';
+
+    const deoName = isDeoSession
+      ? cleanStr(session.deoName || session.displayName, 80)
+      : cleanStr(req.body?.deoName || session.displayName, 80);
+
+    const shiftRaw = isDeoSession
+      ? session.deoShift || getClockShift()
+      : cleanStr(req.body?.shift, 20);
+    const shift: ShiftName = VALID_SHIFTS.has(shiftRaw as ShiftName)
+      ? (shiftRaw as ShiftName)
+      : getClockShift();
+
+    const reqDate = cleanStr(req.body?.attendanceDate, 20);
+    const attendanceDate = /^\d{4}-\d{2}-\d{2}$/.test(reqDate) ? reqDate : getIsoDateString();
+    const workstation = cleanStr(req.body?.workstation, 60);
+    const remarks = cleanStr(req.body?.remarks, 200);
+
+    if (deoName.length < 2) {
+      res.status(400).json({ error: 'Valid DEO Full Name is required to mark attendance.' });
+      return;
+    }
+
+    const norm = (v: string) => v.trim().replace(/\s+/g, ' ').toLowerCase();
+    const normName = norm(deoName);
+    const duplicate = store.deoAttendance.find(
+      (rec) =>
+        String(rec.attendanceDate ?? '') === attendanceDate &&
+        String(rec.shift ?? '') === shift &&
+        norm(String(rec.deoName ?? '')) === normName
+    );
+    if (duplicate) {
+      res.status(409).json({
+        error: `Attendance already marked for ${deoName} (${shift} Shift on ${attendanceDate}).`,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const record = {
+      id: makeId('att'),
+      deskId: DESK_ID,
+      attendanceDate,
+      deoAccountId: isDeoSession ? session.accountId : cleanStr(req.body?.deoAccountId, 60) || session.accountId,
+      deoName,
+      shift,
+      status: 'Present',
+      checkInAtIso: nowIso,
+      workstation,
+      remarks,
+      recordedByName: isDeoSession ? deoName : session.displayName,
+    };
+
+    store.deoAttendance.unshift(record);
+    saveStore();
+    const snapshot = buildPublicSnapshot();
+    broadcastSnapshot();
+    res.json({ ok: true, attendance: record, snapshot });
+  });
+
+  // DEO Shift Attendance Check-Out (server-authoritative timestamp)
+  app.post('/api/desk/deo-attendance/:id/check-out', requireAuth, requireDeoOrEditorAccess, (req: AuthedRequest, res) => {
+    const session = req.session!;
+    const id = cleanStr(req.params.id, 80);
+    const rec = store.deoAttendance.find((a) => a.id === id);
+    if (!rec) {
+      res.status(404).json({ error: 'Attendance record not found.' });
+      return;
+    }
+
+    const norm = (v: string) => v.trim().replace(/\s+/g, ' ').toLowerCase();
+    const isSuperAdmin =
+      session.accountId === 'prokash_admin' && session.accessLevel === 'admin';
+    const isOwnerDeo =
+      session.accessLevel === 'deo' &&
+      (rec.deoAccountId === session.accountId ||
+        norm(String(rec.deoName ?? '')) === norm(session.deoName || session.displayName));
+
+    if (!isSuperAdmin && !isOwnerDeo && session.accessLevel !== 'full') {
+      res.status(403).json({ error: 'You can only mark check-out for your own attendance entry.' });
+      return;
+    }
+
+    if (rec.status === 'Checked Out' && rec.checkOutAtIso) {
+      res.status(409).json({ error: 'Shift check-out has already been recorded for this entry.' });
+      return;
+    }
+
+    const remarks = cleanStr(req.body?.remarks, 200);
+    rec.status = 'Checked Out';
+    rec.checkOutAtIso = new Date().toISOString();
+    if (remarks) {
+      rec.remarks = rec.remarks ? `${String(rec.remarks)} | Out: ${remarks}` : remarks;
+    }
+
+    saveStore();
+    const snapshot = buildPublicSnapshot();
+    broadcastSnapshot();
+    res.json({ ok: true, attendance: rec, snapshot });
   });
 
   // DEO Shift Scheduling & Duty / Stage Target Assignment (Scanned, Uploaded, Forwarded)
@@ -1873,7 +2598,14 @@ async function startServer() {
     sched.uploadedFiles = base.uploadedFiles;
     sched.forwardedFiles = base.forwardedFiles;
 
-    // NOTE: sched.scheduleDate is permanently locked so report dates are never altered.
+    if (typeof req.body?.scheduleDate === 'string') {
+      const nextDate = cleanStr(req.body.scheduleDate, 20);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+        res.status(400).json({ error: 'Enter a valid schedule date (YYYY-MM-DD).' });
+        return;
+      }
+      sched.scheduleDate = nextDate;
+    }
     if (typeof req.body?.deoName === 'string') {
       const deoName = cleanStr(req.body.deoName, 80);
       if (deoName.length < 2) {
@@ -1885,7 +2617,7 @@ async function startServer() {
     if (typeof req.body?.shift === 'string') {
       const shift = cleanStr(req.body.shift, 20) as ShiftName;
       if (!VALID_SHIFTS.has(shift)) {
-        res.status(400).json({ error: 'Select a valid shift (Morning, Evening, or Night).' });
+        res.status(400).json({ error: 'Select a valid shift (Morning, Day, Evening, or Night).' });
         return;
       }
       sched.shift = shift;
@@ -2014,11 +2746,113 @@ async function startServer() {
     if (typeof req.body?.remarks === 'string') {
       sched.remarks = cleanStr(req.body.remarks, 300);
     }
-    sched.updatedAtIso = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    sched.updatedAtIso = nowIso;
+
+    // Sync any changes to Scanned / Uploaded / Forwarded achieved counts directly into live desk reports & shift logs
+    if (stageDoneModified) {
+      const deltaScan = (sched.scannedFiles as number) - base.scannedFiles;
+      const deltaUpload = (sched.uploadedFiles as number) - base.uploadedFiles;
+      const deltaFwd = (sched.forwardedFiles as number) - base.forwardedFiles;
+
+      if (deltaScan !== 0 || deltaUpload !== 0 || deltaFwd !== 0) {
+        ensureDailyMorningSnapshot(false);
+
+        const targetOfficer: IasOfficerKey =
+          sched.iasOfficer === 'saksham'
+            ? 'saksham'
+            : sched.iasOfficer === 'suboor'
+            ? 'suboor'
+            : req.body?.reportIasOfficer === 'saksham'
+            ? 'saksham'
+            : 'suboor';
+
+        const applyDeskDelta = (stageKey: PipelineStageKey, delta: number) => {
+          if (delta === 0) return;
+          const field = getStageField(targetOfficer, stageKey);
+          const currentVal = Math.max(0, Number(store.desk[field]) || 0);
+          (store.desk[field] as number) = Math.max(0, Math.min(200000, currentVal + delta));
+        };
+
+        applyDeskDelta('scanning', deltaScan);
+        applyDeskDelta('uploading', deltaUpload);
+        applyDeskDelta('forwarded_sib', deltaFwd);
+
+        const actorName = req.session!.displayName;
+        const schedDeoName = String(sched.deoName || actorName);
+        const schedDate = String(sched.scheduleDate || getIsoDateString());
+        const schedShift = (VALID_SHIFTS.has(sched.shift as ShiftName)
+          ? sched.shift
+          : getClockShift()) as ShiftName;
+
+        store.desk.activeShift = schedShift;
+        store.desk.lastUpdatedBy = actorName;
+        store.desk.lastUpdatedUnit = 'BDO Desk';
+        store.desk.updatedAtIso = nowIso;
+
+        if (deltaScan > 0) {
+          store.shiftLogs.unshift({
+            id: makeId('slog'),
+            deskId: DESK_ID,
+            logDate: schedDate,
+            shift: schedShift,
+            iasOfficer: targetOfficer,
+            stage: 'scanning',
+            filesProcessed: deltaScan,
+            unit: 'BDO Desk' as StakeholderUnit,
+            memoRef: '',
+            remarks: `Updated via DEO Schedule (${schedDeoName})`,
+            createdByName: actorName,
+            deoName: schedDeoName,
+            autoForwardedSib: false,
+            createdAtIso: nowIso,
+          });
+        }
+        if (deltaUpload > 0) {
+          store.shiftLogs.unshift({
+            id: makeId('slog'),
+            deskId: DESK_ID,
+            logDate: schedDate,
+            shift: schedShift,
+            iasOfficer: targetOfficer,
+            stage: 'uploading',
+            filesProcessed: deltaUpload,
+            unit: 'BDO Desk' as StakeholderUnit,
+            memoRef: '',
+            remarks:
+              deltaFwd > 0
+                ? `Updated via DEO Schedule (${schedDeoName}) · Forwarded to SIB (+${deltaFwd})`
+                : `Updated via DEO Schedule (${schedDeoName})`,
+            createdByName: actorName,
+            deoName: schedDeoName,
+            autoForwardedSib: deltaFwd >= deltaUpload,
+            createdAtIso: nowIso,
+          });
+        } else if (deltaFwd > 0) {
+          store.shiftLogs.unshift({
+            id: makeId('slog'),
+            deskId: DESK_ID,
+            logDate: schedDate,
+            shift: schedShift,
+            iasOfficer: targetOfficer,
+            stage: 'forwarded_sib',
+            filesProcessed: deltaFwd,
+            unit: 'BDO Desk' as StakeholderUnit,
+            memoRef: '',
+            remarks: `Forwarded to SIB updated via DEO Schedule (${schedDeoName})`,
+            createdByName: actorName,
+            deoName: schedDeoName,
+            autoForwardedSib: false,
+            createdAtIso: nowIso,
+          });
+        }
+      }
+    }
+
     saveStore();
     const snapshot = buildPublicSnapshot();
     broadcastSnapshot();
-    res.json({ ok: true, schedule: normalizeDeoScheduleRecord(sched), snapshot });
+    res.json({ ok: true, schedule: normalizeDeoScheduleRecord(sched), desk: store.desk, snapshot });
   });
 
   // Dispatch Lots
@@ -2385,6 +3219,7 @@ async function startServer() {
         if (!appId) continue;
         const normKey = appId.toLowerCase();
         const incomingName = cleanStr(r?.name, 80);
+        const incomingMobileNo = cleanStr(r?.mobileNo, 30);
         const incomingGp = cleanStr(r?.gp, 60);
         const incomingHearingDate = cleanStr(r?.hearingDate, 24);
         const incomingAttendance =
@@ -2402,6 +3237,7 @@ async function startServer() {
             ...prev,
             appId: String(prev.appId || appId),
             name: incomingName || String(prev.name ?? ''),
+            mobileNo: incomingMobileNo || String(prev.mobileNo ?? ''),
             gp:
               incomingGp && incomingGp !== 'Unspecified'
                 ? incomingGp
@@ -2425,6 +3261,7 @@ async function startServer() {
           const newRec = {
             appId,
             name: incomingName,
+            mobileNo: incomingMobileNo,
             gp: incomingGp || 'Unspecified',
             hearingDate: incomingHearingDate,
             attendance: incomingAttendance,
@@ -2461,6 +3298,7 @@ async function startServer() {
     }
 
     if (syncAppliedToPipeline) {
+      ensureDailyMorningSnapshot(false);
       const effectiveScanning = Math.max(sc.scanning, mergedStageCounts.scanning);
       const effectiveUploading = Math.max(sc.uploading, mergedStageCounts.uploading);
       const effectiveSib = Math.max(sc.forwarded_sib, mergedStageCounts.forwarded_sib, effectiveUploading);
@@ -2535,28 +3373,34 @@ async function startServer() {
     const q = cleanStr(req.query.q, 80).toLowerCase();
     const officer = cleanStr(req.query.officer, 20);
     const stage = cleanStr(req.query.stage, 30);
+    const attendance = cleanStr(req.query.attendance, 20);
+    const exportAll = req.query.exportAll === '1' || req.query.exportAll === 'true';
 
     const matched = store.caseRecords.filter((rec) => {
       if (officer && officer !== 'all' && rec.iasOfficer !== officer) return false;
       if (stage && stage !== 'all' && rec.stage !== stage) return false;
+      if (attendance && attendance !== 'all' && rec.attendance !== attendance) return false;
       if (!q) return true;
       return (
         String(rec.appId ?? '').toLowerCase().includes(q) ||
         String(rec.name ?? '').toLowerCase().includes(q) ||
-        String(rec.gp ?? '').toLowerCase().includes(q) ||
-        String(rec.memoNo ?? '').toLowerCase().includes(q)
+        String(rec.mobileNo ?? '').toLowerCase().includes(q) ||
+        String(rec.gp ?? '').toLowerCase().includes(q)
       );
     });
 
     res.json({
       totalArchived: store.caseRecords.length,
       matchedCount: matched.length,
-      records: matched.slice(0, 120),
+      records: exportAll ? matched : matched.slice(0, 120),
     });
   });
 
-  // Admin-Only Case Record Modification (hearingDate stays locked!)
-  app.patch('/api/desk/case-records', requireAuth, requireAdminOnly, (req: AuthedRequest, res) => {
+  // Case Record Modification (Admin: full edit except locked hearingDate; Editor/DEO: single-click Attendance & Stage)
+  app.patch('/api/desk/case-records', requireAuth, requireDeoOrEditorAccess, (req: AuthedRequest, res) => {
+    const session = req.session!;
+    const isSuperAdmin =
+      session.accountId === 'prokash_admin' && session.accessLevel === 'admin';
     const iasOfficer = cleanStr(req.body?.iasOfficer, 20) as IasOfficerKey;
     const appId = cleanStr(req.body?.appId, 60);
     if ((iasOfficer !== 'suboor' && iasOfficer !== 'saksham') || !appId) {
@@ -2575,32 +3419,144 @@ async function startServer() {
     }
 
     const prev = store.caseRecords[idx];
+    const quickStages = new Set<PipelineStageKey>(['scanning', 'uploading', 'forwarded_sib']);
+
+    const nextAttendance =
+      req.body?.attendance === 'Attended' ||
+      req.body?.attendance === 'Absent' ||
+      (isSuperAdmin && req.body?.attendance === 'Unknown')
+        ? req.body.attendance
+        : prev.attendance;
+
+    const requestedStage = req.body?.stage;
+    let nextStage = prev.stage;
+    if (typeof requestedStage === 'string') {
+      if (isSuperAdmin) {
+        if (requestedStage === 'unassigned' || VALID_STAGES.has(requestedStage as PipelineStageKey)) {
+          nextStage = requestedStage as PipelineStageKey | 'unassigned';
+        }
+      } else if (quickStages.has(requestedStage as PipelineStageKey)) {
+        nextStage = requestedStage as PipelineStageKey;
+      }
+    }
+
     const nextRec = {
       ...prev,
-      name: typeof req.body?.name === 'string' ? cleanStr(req.body.name, 80) : prev.name,
-      gp: typeof req.body?.gp === 'string' ? cleanStr(req.body.gp, 60) || 'Unspecified' : prev.gp,
-      attendance:
-        req.body?.attendance === 'Attended' ||
-        req.body?.attendance === 'Absent' ||
-        req.body?.attendance === 'Unknown'
-          ? req.body.attendance
-          : prev.attendance,
-      stage:
-        req.body?.stage === 'unassigned' || VALID_STAGES.has(req.body?.stage as PipelineStageKey)
-          ? req.body.stage
-          : prev.stage,
-      memoNo: typeof req.body?.memoNo === 'string' ? cleanStr(req.body.memoNo, 60) : prev.memoNo,
+      name:
+        isSuperAdmin && typeof req.body?.name === 'string'
+          ? cleanStr(req.body.name, 80)
+          : prev.name,
+      mobileNo:
+        isSuperAdmin && typeof req.body?.mobileNo === 'string'
+          ? cleanStr(req.body.mobileNo, 30)
+          : String(prev.mobileNo ?? ''),
+      gp:
+        isSuperAdmin && typeof req.body?.gp === 'string'
+          ? cleanStr(req.body.gp, 60) || 'Unspecified'
+          : prev.gp,
+      attendance: nextAttendance,
+      stage: nextStage,
+      memoNo:
+        isSuperAdmin && typeof req.body?.memoNo === 'string'
+          ? cleanStr(req.body.memoNo, 60)
+          : prev.memoNo,
       remarks:
-        typeof req.body?.remarks === 'string' ? cleanStr(req.body.remarks, 120) : prev.remarks,
+        isSuperAdmin && typeof req.body?.remarks === 'string'
+          ? cleanStr(req.body.remarks, 120)
+          : prev.remarks,
       // hearingDate is intentionally preserved verbatim
       hearingDate: prev.hearingDate,
       iasOfficer,
     };
 
+    ensureDailyMorningSnapshot(false);
     store.caseRecords[idx] = nextRec;
+
+    // Sync Attendance & Stage changes directly into live desk report counters using safe deltas
+    // so existing baseline / DEO / manual totals are preserved and never wiped.
+    const wasAttended = prev.attendance === 'Attended';
+    const isAttended = nextRec.attendance === 'Attended';
+    const attendedDelta = (isAttended ? 1 : 0) - (wasAttended ? 1 : 0);
+
+    if (attendedDelta !== 0) {
+      if (iasOfficer === 'suboor') {
+        store.desk.suboorBaselineAttended = Math.max(
+          0,
+          Math.min(store.desk.suboorBaselineTotal, store.desk.suboorBaselineAttended + attendedDelta)
+        );
+      } else {
+        store.desk.sakshamBaselineAttended = Math.max(
+          0,
+          Math.min(store.desk.sakshamBaselineTotal, store.desk.sakshamBaselineAttended + attendedDelta)
+        );
+      }
+    }
+
+    const STAGE_ORDER: PipelineStageKey[] = [
+      'scanning',
+      'uploading',
+      'forwarded_sib',
+      'sib_investigated',
+      'screening',
+      'forwarded_dm',
+    ];
+    const prevRank = STAGE_ORDER.indexOf(prev.stage as PipelineStageKey);
+    const nextRank = STAGE_ORDER.indexOf(nextRec.stage as PipelineStageKey);
+
+    const adjustStageField = (stageKey: PipelineStageKey, delta: number) => {
+      if (iasOfficer === 'suboor') {
+        if (stageKey === 'scanning') {
+          store.desk.suboorScanning = Math.max(0, Math.min(200000, store.desk.suboorScanning + delta));
+        } else if (stageKey === 'uploading') {
+          store.desk.suboorUploading = Math.max(0, Math.min(200000, store.desk.suboorUploading + delta));
+        } else if (stageKey === 'forwarded_sib') {
+          store.desk.suboorForwardedSib = Math.max(0, Math.min(200000, store.desk.suboorForwardedSib + delta));
+        } else if (stageKey === 'sib_investigated') {
+          store.desk.suboorSibInvestigated = Math.max(0, Math.min(200000, store.desk.suboorSibInvestigated + delta));
+        } else if (stageKey === 'screening') {
+          store.desk.suboorScreening = Math.max(0, Math.min(200000, store.desk.suboorScreening + delta));
+        } else if (stageKey === 'forwarded_dm') {
+          store.desk.suboorForwardedDm = Math.max(0, Math.min(200000, store.desk.suboorForwardedDm + delta));
+        }
+      } else {
+        if (stageKey === 'scanning') {
+          store.desk.sakshamScanning = Math.max(0, Math.min(200000, store.desk.sakshamScanning + delta));
+        } else if (stageKey === 'uploading') {
+          store.desk.sakshamUploading = Math.max(0, Math.min(200000, store.desk.sakshamUploading + delta));
+        } else if (stageKey === 'forwarded_sib') {
+          store.desk.sakshamForwardedSib = Math.max(0, Math.min(200000, store.desk.sakshamForwardedSib + delta));
+        } else if (stageKey === 'sib_investigated') {
+          store.desk.sakshamSibInvestigated = Math.max(0, Math.min(200000, store.desk.sakshamSibInvestigated + delta));
+        } else if (stageKey === 'screening') {
+          store.desk.sakshamScreening = Math.max(0, Math.min(200000, store.desk.sakshamScreening + delta));
+        } else if (stageKey === 'forwarded_dm') {
+          store.desk.sakshamForwardedDm = Math.max(0, Math.min(200000, store.desk.sakshamForwardedDm + delta));
+        }
+      }
+    };
+
+    if (nextRank > prevRank) {
+      for (let i = prevRank + 1; i <= nextRank; i += 1) {
+        adjustStageField(STAGE_ORDER[i], 1);
+      }
+    } else if (nextRank < prevRank) {
+      for (let i = nextRank + 1; i <= prevRank; i += 1) {
+        adjustStageField(STAGE_ORDER[i], -1);
+      }
+    }
+
+    if (attendedDelta !== 0 || nextRank !== prevRank) {
+      store.desk.lastUpdatedBy = session.deoName
+        ? `${session.deoName} (DEO)`
+        : session.displayName;
+      store.desk.lastUpdatedUnit = session.unit;
+      store.desk.updatedAtIso = new Date().toISOString();
+    }
+
     saveStore();
+    const snapshot = buildPublicSnapshot();
     broadcastSnapshot();
-    res.json({ ok: true, record: nextRec });
+    res.json({ ok: true, record: nextRec, snapshot });
   });
 
   app.get('/api/health', (_req, res) => {
@@ -2610,6 +3566,469 @@ async function startServer() {
       portalTitle: PORTAL_TITLE,
       activePortalPath: store.portalUrl.activePath,
     });
+  });
+
+  // Load public Firebase client config once for the standalone single-page Calling Desk HTML & proxy
+  let publicFirebaseCfg: { projectId: string; firestoreDatabaseId: string; apiKey: string } | null = null;
+  try {
+    const rawCfg = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(rawCfg) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+      apiKey?: string;
+    };
+    if (parsed.projectId && parsed.firestoreDatabaseId) {
+      publicFirebaseCfg = {
+        projectId: parsed.projectId,
+        firestoreDatabaseId: parsed.firestoreDatabaseId,
+        apiKey: parsed.apiKey || '',
+      };
+    }
+  } catch (err) {
+    console.warn('Unable to load firebase-applet-config.json for standalone calling desk:', err);
+  }
+
+  // =========================================================================
+  // Same-Origin Public Proxy for Standalone Absentee & Deficiency Calling Desk
+  // Eliminates browser CORS, ad-blocker, CSP, and mobile WebView "Failed to fetch" errors
+  // while keeping Firestore Security Rules as the single source of truth.
+  // =========================================================================
+  const CALLING_DESK_VALID_CATS = new Set([
+    'rescheduled_normal',
+    'deficiency_before_verification',
+    'deficiency_after_verification',
+  ]);
+  const CALLING_DESK_VALID_OUTCOMES = new Set([
+    'attended',
+    'not_received',
+    'will_attend_next_day',
+  ]);
+  const CALLING_DESK_CAT_PRIO: Record<string, number> = {
+    rescheduled_normal: 0,
+    deficiency_before_verification: 1,
+    deficiency_after_verification: 2,
+  };
+  const CALLING_CACHE_TTL_MS = 10_000;
+
+  interface CallingDeskQueueDto {
+    appId: string;
+    iasOfficer: 'suboor' | 'saksham';
+    name: string;
+    mobileNo: string;
+    category: 'rescheduled_normal' | 'deficiency_before_verification' | 'deficiency_after_verification';
+    attendance: 'Attended' | 'Absent' | 'Unknown';
+  }
+  interface CallingDeskLogDto {
+    id: string;
+    deskId: string;
+    appId: string;
+    iasOfficer: 'suboor' | 'saksham';
+    applicantName: string;
+    mobileNo: string;
+    category: 'rescheduled_normal' | 'deficiency_before_verification' | 'deficiency_after_verification';
+    callOutcome: 'attended' | 'not_received' | 'will_attend_next_day';
+    remarks: string;
+    callerName: string;
+    callDate: string;
+    calledAtIso: string;
+    syncedToRegistry: boolean;
+  }
+
+  let callingDeskCache: {
+    queueItems: CallingDeskQueueDto[];
+    logs: CallingDeskLogDto[];
+    fetchedAtMs: number;
+    fetchedAtIso: string;
+  } | null = null;
+  let callingDeskInFlight: Promise<{
+    queueItems: CallingDeskQueueDto[];
+    logs: CallingDeskLogDto[];
+    fetchedAtIso: string;
+  }> | null = null;
+
+  const cleanCallingStr = (val: unknown, maxLen: number): string =>
+    typeof val === 'string'
+      ? val.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, maxLen)
+      : '';
+
+  const getFirestoreRestBase = () => {
+    if (!publicFirebaseCfg) return null;
+    return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      publicFirebaseCfg.projectId
+    )}/databases/${encodeURIComponent(publicFirebaseCfg.firestoreDatabaseId)}/documents`;
+  };
+
+  const getApiKeyQuery = () =>
+    publicFirebaseCfg?.apiKey ? `?key=${encodeURIComponent(publicFirebaseCfg.apiKey)}` : '';
+
+  const runFirestorePublicQuery = async (structuredQuery: Record<string, unknown>) => {
+    const base = getFirestoreRestBase();
+    if (!base) throw new Error('Calling Desk database configuration is unavailable.');
+    const url = `${base}/desks/${encodeURIComponent(DESK_ID)}:runQuery${getApiKeyQuery()}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ structuredQuery }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const payload = (await resp.json().catch(() => null)) as
+      | Array<{ document?: { name?: string; fields?: Record<string, Record<string, unknown>> }; error?: { message?: string } }>
+      | { error?: { message?: string } }
+      | null;
+    if (!resp.ok) {
+      const errMsg =
+        (payload && !Array.isArray(payload) && payload.error?.message) ||
+        (Array.isArray(payload) && payload[0]?.error?.message) ||
+        `Database request failed (${resp.status})`;
+      const err = new Error(errMsg) as Error & { status?: number };
+      err.status = resp.status;
+      throw err;
+    }
+    return Array.isArray(payload) ? payload : [];
+  };
+
+  const fetchCallingDeskDataFromFirestore = async (forceFresh: boolean) => {
+    if (!forceFresh && callingDeskCache && Date.now() - callingDeskCache.fetchedAtMs < CALLING_CACHE_TTL_MS) {
+      return {
+        queueItems: callingDeskCache.queueItems,
+        logs: callingDeskCache.logs,
+        fetchedAtIso: callingDeskCache.fetchedAtIso,
+      };
+    }
+    if (callingDeskInFlight) return callingDeskInFlight;
+
+    callingDeskInFlight = (async () => {
+      const [queueRows, logRows] = await Promise.all([
+        runFirestorePublicQuery({
+          from: [{ collectionId: 'callingQueueChunks' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'deskId' },
+              op: 'EQUAL',
+              value: { stringValue: DESK_ID },
+            },
+          },
+          limit: 500,
+        }),
+        runFirestorePublicQuery({
+          from: [{ collectionId: 'callingLogs' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'deskId' },
+              op: 'EQUAL',
+              value: { stringValue: DESK_ID },
+            },
+          },
+          orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+          limit: 1000,
+        }),
+      ]);
+
+      const strVal = (f: Record<string, Record<string, unknown>> | undefined, k: string) =>
+        typeof f?.[k]?.stringValue === 'string' ? (f[k].stringValue as string) : '';
+      const intVal = (f: Record<string, Record<string, unknown>> | undefined, k: string) => {
+        const raw = f?.[k]?.integerValue ?? f?.[k]?.doubleValue;
+        const n = Number(raw);
+        return Number.isFinite(n) ? Math.trunc(n) : 0;
+      };
+      const boolVal = (f: Record<string, Record<string, unknown>> | undefined, k: string) =>
+        Boolean(f?.[k]?.booleanValue);
+
+      const chunks: Array<{ chunkIndex: number; items: CallingDeskQueueDto[] }> = [];
+      for (const row of queueRows) {
+        const fields = row.document?.fields;
+        if (!fields) continue;
+        const arrayContainer = fields.items?.arrayValue as
+          | { values?: Array<{ mapValue?: { fields?: Record<string, Record<string, unknown>> } }> }
+          | undefined;
+        const vals = Array.isArray(arrayContainer?.values) ? arrayContainer.values : [];
+        const items: CallingDeskQueueDto[] = [];
+        for (const v of vals) {
+          const rf = v.mapValue?.fields;
+          if (!rf) continue;
+          const appId = cleanCallingStr(strVal(rf, 'appId'), 60);
+          if (!appId) continue;
+          const rawCat = strVal(rf, 'category');
+          const rawAtt = strVal(rf, 'attendance');
+          items.push({
+            appId,
+            iasOfficer: strVal(rf, 'iasOfficer') === 'saksham' ? 'saksham' : 'suboor',
+            name: cleanCallingStr(strVal(rf, 'name'), 120) || 'Unnamed Applicant',
+            mobileNo: cleanCallingStr(strVal(rf, 'mobileNo'), 30),
+            category: CALLING_DESK_VALID_CATS.has(rawCat)
+              ? (rawCat as CallingDeskQueueDto['category'])
+              : 'rescheduled_normal',
+            attendance: rawAtt === 'Attended' || rawAtt === 'Absent' ? rawAtt : 'Unknown',
+          });
+        }
+        chunks.push({ chunkIndex: intVal(fields, 'chunkIndex'), items });
+      }
+      chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+      const queueItems = chunks
+        .flatMap((c) => c.items)
+        .sort(
+          (a, b) =>
+            (CALLING_DESK_CAT_PRIO[a.category] ?? 9) - (CALLING_DESK_CAT_PRIO[b.category] ?? 9) ||
+            a.name.localeCompare(b.name)
+        );
+
+      const nowIso = new Date().toISOString();
+      const todayIso = nowIso.slice(0, 10);
+      const logs: CallingDeskLogDto[] = [];
+      for (const row of logRows) {
+        const docObj = row.document;
+        const lf = docObj?.fields;
+        if (!docObj || !lf) continue;
+        const parts = String(docObj.name || '').split('/');
+        const logId = parts[parts.length - 1] || `call_${Date.now().toString(36)}`;
+        const rawCat = strVal(lf, 'category');
+        const rawOut = strVal(lf, 'callOutcome');
+        const createdTs =
+          typeof lf.createdAt?.timestampValue === 'string'
+            ? (lf.createdAt.timestampValue as string)
+            : '';
+        logs.push({
+          id: logId,
+          deskId: cleanCallingStr(strVal(lf, 'deskId'), 64) || DESK_ID,
+          appId: cleanCallingStr(strVal(lf, 'appId'), 60),
+          iasOfficer: strVal(lf, 'iasOfficer') === 'saksham' ? 'saksham' : 'suboor',
+          applicantName: cleanCallingStr(strVal(lf, 'applicantName'), 120) || 'Applicant',
+          mobileNo: cleanCallingStr(strVal(lf, 'mobileNo'), 30),
+          category: CALLING_DESK_VALID_CATS.has(rawCat)
+            ? (rawCat as CallingDeskLogDto['category'])
+            : 'rescheduled_normal',
+          callOutcome: CALLING_DESK_VALID_OUTCOMES.has(rawOut)
+            ? (rawOut as CallingDeskLogDto['callOutcome'])
+            : 'not_received',
+          remarks: cleanCallingStr(strVal(lf, 'remarks'), 500),
+          callerName: cleanCallingStr(strVal(lf, 'callerName'), 120) || 'Caller',
+          callDate: cleanCallingStr(strVal(lf, 'callDate'), 20) || todayIso,
+          calledAtIso: cleanCallingStr(strVal(lf, 'calledAtIso'), 40) || createdTs || nowIso,
+          syncedToRegistry: boolVal(lf, 'syncedToRegistry'),
+        });
+      }
+
+      callingDeskCache = { queueItems, logs, fetchedAtMs: Date.now(), fetchedAtIso: nowIso };
+      return { queueItems, logs, fetchedAtIso: nowIso };
+    })().finally(() => {
+      callingDeskInFlight = null;
+    });
+
+    return callingDeskInFlight;
+  };
+
+  app.use('/api/calling-desk', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/calling-desk/data', async (req, res) => {
+    try {
+      const forceFresh = req.query.fresh === '1';
+      const data = await fetchCallingDeskDataFromFirestore(forceFresh);
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const message = err instanceof Error ? err.message : 'Unable to load calling list.';
+      res.status(status === 429 ? 429 : 502).json({ ok: false, error: message });
+    }
+  });
+
+  app.post('/api/calling-desk/log', async (req, res) => {
+    const base = getFirestoreRestBase();
+    if (!base || !publicFirebaseCfg) {
+      res.status(503).json({ ok: false, error: 'Calling Desk configuration is unavailable.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const appId = cleanCallingStr(body.appId, 60);
+    const callerName = cleanCallingStr(body.callerName, 120);
+    if (!appId) {
+      res.status(400).json({ ok: false, error: 'Application reference is required.' });
+      return;
+    }
+    if (callerName.length < 2) {
+      res.status(400).json({ ok: false, error: 'Please enter your name (at least 2 characters).' });
+      return;
+    }
+    const iasOfficer: 'suboor' | 'saksham' = body.iasOfficer === 'saksham' ? 'saksham' : 'suboor';
+    const applicantName = cleanCallingStr(body.applicantName, 120) || 'Applicant';
+    const mobileNo = cleanCallingStr(body.mobileNo, 30);
+    const rawCat = typeof body.category === 'string' ? body.category : '';
+    const category = (CALLING_DESK_VALID_CATS.has(rawCat)
+      ? rawCat
+      : 'rescheduled_normal') as CallingDeskLogDto['category'];
+    const rawOut = typeof body.callOutcome === 'string' ? body.callOutcome : '';
+    const callOutcome = (CALLING_DESK_VALID_OUTCOMES.has(rawOut)
+      ? rawOut
+      : 'not_received') as CallingDeskLogDto['callOutcome'];
+    const remarks = cleanCallingStr(body.remarks, 500);
+    const rawDate = cleanCallingStr(body.callDate, 20);
+    const callDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+      ? rawDate
+      : new Date().toISOString().slice(0, 10);
+    const calledAtIso = new Date().toISOString().slice(0, 40);
+    const logId = `call_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+    const docPath = `projects/${publicFirebaseCfg.projectId}/databases/${publicFirebaseCfg.firestoreDatabaseId}/documents/desks/${DESK_ID}/callingLogs/${logId}`;
+
+    try {
+      const resp = await fetch(`${base}:commit${getApiKeyQuery()}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: docPath,
+                fields: {
+                  deskId: { stringValue: DESK_ID },
+                  appId: { stringValue: appId },
+                  iasOfficer: { stringValue: iasOfficer },
+                  applicantName: { stringValue: applicantName },
+                  mobileNo: { stringValue: mobileNo },
+                  category: { stringValue: category },
+                  callOutcome: { stringValue: callOutcome },
+                  remarks: { stringValue: remarks },
+                  callerName: { stringValue: callerName },
+                  callDate: { stringValue: callDate },
+                  calledAtIso: { stringValue: calledAtIso },
+                  syncedToRegistry: { booleanValue: false },
+                },
+              },
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const payload = (await resp.json().catch(() => null)) as { error?: { message?: string } } | null;
+      if (!resp.ok) {
+        const msg = payload?.error?.message || `Unable to save call status (${resp.status}).`;
+        res.status(resp.status === 429 ? 429 : 502).json({ ok: false, error: msg });
+        return;
+      }
+
+      const savedLog: CallingDeskLogDto = {
+        id: logId,
+        deskId: DESK_ID,
+        appId,
+        iasOfficer,
+        applicantName,
+        mobileNo,
+        category,
+        callOutcome,
+        remarks,
+        callerName,
+        callDate,
+        calledAtIso,
+        syncedToRegistry: false,
+      };
+      if (callingDeskCache) {
+        callingDeskCache = {
+          ...callingDeskCache,
+          logs: [savedLog, ...callingDeskCache.logs],
+        };
+      }
+      res.status(201).json({ ok: true, log: savedLog });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to save call status.';
+      res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
+  const deriveSafePortalBaseUrl = (req: Request): string => {
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    // Strict hostname[:port] validation to prevent header injection
+    if (!rawHost || rawHost.length > 255 || !/^[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/.test(rawHost)) {
+      return '';
+    }
+    return `${proto}://${rawHost}`;
+  };
+
+  const serveStandaloneCallingDesk = (req: Request, res: Response, asDownload = false) => {
+    if (!publicFirebaseCfg) {
+      res.status(503).type('text/plain').send('Calling Desk configuration is unavailable.');
+      return;
+    }
+    const activePath = normalizePortalPath(store.portalUrl.activePath) ?? DEFAULT_PORTAL_ACTIVE_PATH;
+    const portalBaseUrl = deriveSafePortalBaseUrl(req);
+    const html = buildCallingDeskStandaloneHtml({
+      projectId: publicFirebaseCfg.projectId,
+      firestoreDatabaseId: publicFirebaseCfg.firestoreDatabaseId,
+      apiKey: publicFirebaseCfg.apiKey,
+      deskId: DESK_ID,
+      officeName: OFFICE_NAME,
+      districtName: DISTRICT_NAME,
+      portalTitle: PORTAL_TITLE,
+      portalReturnUrl: portalBaseUrl ? `${portalBaseUrl}${activePath}/` : `${activePath}/`,
+      portalBaseUrl,
+    });
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (asDownload) {
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="CAA_Absentee_Deficiency_Calling_Desk.html"'
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+    }
+    res.status(200).send(html);
+  };
+
+  app.get('/api/calling-desk/download', (req, res) => {
+    serveStandaloneCallingDesk(req, res, true);
+  });
+
+  // Serve standalone single-page Absentee & Deficiency Calling Desk HTML before canonical URL guard
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    const reqPath = (req.path || '/').toLowerCase().replace(/\/+$/, '') || '/';
+    const activePath = (normalizePortalPath(store.portalUrl.activePath) ?? DEFAULT_PORTAL_ACTIVE_PATH).toLowerCase();
+    const downloadPaths = new Set([
+      '/calling-desk-download.html',
+      `${activePath}/calling-desk-download.html`,
+    ]);
+    if (downloadPaths.has(reqPath)) {
+      serveStandaloneCallingDesk(req, res, true);
+      return;
+    }
+    const standalonePaths = new Set([
+      '/calling-desk.html',
+      '/calling-desk',
+      '/absentee-calling.html',
+      '/absentee-calling',
+      '/absentee-calling-desk.html',
+      '/absentee-calling-desk',
+      `${activePath}/calling-desk.html`,
+      `${activePath}/calling-desk`,
+      `${activePath}/absentee-calling.html`,
+      `${activePath}/absentee-calling-desk.html`,
+    ]);
+    if (standalonePaths.has(reqPath)) {
+      serveStandaloneCallingDesk(req, res, false);
+      return;
+    }
+    next();
   });
 
   // =========================================================================
@@ -2622,7 +4041,7 @@ async function startServer() {
     }
 
     const reqPath = req.path || '/';
-    // Never intercept API routes, Vite dev module paths, or static asset files
+    // Never intercept API routes, Vite dev module paths, or static asset requests
     if (
       reqPath === '/api' ||
       reqPath.startsWith('/api/') ||
@@ -2631,8 +4050,7 @@ async function startServer() {
       reqPath.startsWith('/node_modules/') ||
       reqPath.startsWith('/assets/') ||
       reqPath === '/favicon.ico' ||
-      reqPath === '/robots.txt' ||
-      reqPath === '/manifest.webmanifest'
+      reqPath === '/robots.txt'
     ) {
       next();
       return;
@@ -2658,10 +4076,17 @@ async function startServer() {
   // =========================================================================
   // Vite Dev Middleware or Static Production Build
   // =========================================================================
+  const httpServer = http.createServer(app);
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2673,7 +4098,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
       `CAA Hearing Monitoring System running on http://0.0.0.0:${PORT}${store.portalUrl.activePath}/`
     );

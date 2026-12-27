@@ -70,7 +70,13 @@ export function ShiftsHandoverView({
   const [handoverDate, setHandoverDate] = useState(getTodayIsoDate());
   const [outgoingShift, setOutgoingShift] = useState<ShiftName>(desk.activeShift);
   const [incomingShift, setIncomingShift] = useState<ShiftName>(
-    desk.activeShift === 'Morning' ? 'Evening' : desk.activeShift === 'Evening' ? 'Night' : 'Morning'
+    desk.activeShift === 'Morning'
+      ? 'Day'
+      : desk.activeShift === 'Day'
+      ? 'Evening'
+      : desk.activeShift === 'Evening'
+      ? 'Night'
+      : 'Morning'
   );
   const [summaryNotes, setSummaryNotes] = useState('');
   const [bottlenecks, setBottlenecks] = useState('');
@@ -127,6 +133,7 @@ export function ShiftsHandoverView({
     const dayEntries = shiftLogs.filter((l) => l.logDate === reportDay);
     return {
       Morning: dayEntries.filter((l) => l.shift === 'Morning').reduce((s, l) => s + l.filesProcessed, 0),
+      Day: dayEntries.filter((l) => l.shift === 'Day').reduce((s, l) => s + l.filesProcessed, 0),
       Evening: dayEntries.filter((l) => l.shift === 'Evening').reduce((s, l) => s + l.filesProcessed, 0),
       Night: dayEntries.filter((l) => l.shift === 'Night').reduce((s, l) => s + l.filesProcessed, 0),
     };
@@ -383,7 +390,7 @@ export function ShiftsHandoverView({
           >
             <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                {(['all', 'Morning', 'Evening', 'Night'] as const).map((sh) => (
+                {(['all', 'Morning', 'Day', 'Evening', 'Night'] as const).map((sh) => (
                   <button
                     key={sh}
                     type="button"
@@ -615,7 +622,7 @@ export function ShiftsHandoverView({
               <div className="py-12 px-6 text-center">
                 <p className="text-sm font-medium text-slate-700">No shift logs recorded</p>
                 <p className="text-xs text-slate-500 mt-1">
-                  Morning, Evening, and Night shift processing entries from Admin, Editors, and DEOs
+                  Morning, Day, Evening, and Night shift processing entries from Admin, Editors, and DEOs
                   will appear here in real time.
                 </p>
               </div>

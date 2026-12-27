@@ -12,13 +12,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Check, Copy, Download, FileDown } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, Copy, Download, FileDown, RefreshCw } from 'lucide-react';
 import {
   DESK_ID,
   DISTRICT_NAME,
   OFFICE_NAME,
   PIPELINE_STAGES,
   PORTAL_TITLE,
+  deriveDmForwardingStatusFromDesk,
   formatOfficerName,
   formatReportDateDisplay,
   formatSavedTimestamp,
@@ -26,45 +27,65 @@ import {
   type DeoSchedule,
   type DeskState,
   type DispatchLot,
+  type ExcelReconciliationSummary,
   type ShiftHandover,
   type ShiftLog,
   type StakeholderUnit,
 } from '../types/caa';
 import { buildSitrepPlainText, exportSituationReportExcel } from '../lib/excelMapper';
 import { exportSituationReportPdf } from '../lib/sitrepPdf';
+import { apiClient } from '../lib/apiClient';
+import { checkOfficerOutOfSync } from '../lib/firestoreStore';
 
 interface SituationReportViewProps {
+  token: string;
   desk: DeskState;
   lots: DispatchLot[];
   shiftLogs: ShiftLog[];
   handovers: ShiftHandover[];
   deoSchedules: DeoSchedule[];
+  excelSummary: ExcelReconciliationSummary;
   officerName: string;
   activeUnit: StakeholderUnit;
+  canEdit: boolean;
+  onDataChanged: () => Promise<void>;
 }
 
-const PIE_COLORS = ['#2563EB', '#0D9488', '#CBD5E1'];
+const PIE_COLORS = ['#2563EB', '#0D9488', '#F59E0B'];
 
 export function SituationReportView({
+  token,
   desk,
   lots,
   shiftLogs,
   handovers,
   deoSchedules,
+  excelSummary,
   officerName,
   activeUnit,
+  canEdit,
+  onDataChanged,
 }: SituationReportViewProps) {
   const [copied, setCopied] = useState(false);
   const [pdfExporting, setPdfExporting] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+
+  const suboorOutOfSync = checkOfficerOutOfSync(desk, excelSummary.suboor);
+  const sakshamOutOfSync = checkOfficerOutOfSync(desk, excelSummary.saksham);
+  const anyOutOfSync = suboorOutOfSync || sakshamOutOfSync;
 
   const reportDateLabel = formatReportDateDisplay(desk.reportDate);
   const lastSavedLabel = formatSavedTimestamp(desk.updatedAtIso, desk.reportDate);
 
   const totalBaseline = desk.suboorBaselineTotal + desk.sakshamBaselineTotal;
   const totalAttended = desk.suboorBaselineAttended + desk.sakshamBaselineAttended;
-  const totalAbsent = Math.max(0, totalBaseline - totalAttended);
+  const suboorPendingHearing = Math.max(0, desk.suboorBaselineTotal - desk.suboorBaselineAttended);
+  const sakshamPendingHearing = Math.max(0, desk.sakshamBaselineTotal - desk.sakshamBaselineAttended);
+  const totalPendingHearing = Math.max(0, totalBaseline - totalAttended);
+
   const combinedDm = desk.suboorForwardedDm + desk.sakshamForwardedDm;
+  const combinedGranted = desk.suboorCitizenshipGranted + desk.sakshamCitizenshipGranted;
   const openLots = lots.filter((l) => l.status === 'dispatched' || l.status === 'in_transit');
   const latestHandover = handovers[0] ?? null;
   const totalDeoTarget = deoSchedules.reduce((s, d) => s + d.assignedFiles, 0);
@@ -75,6 +96,26 @@ export function SituationReportView({
   const deoUploadTarget = deoSchedules.reduce((s, d) => s + (d.assignedUploading ?? 0), 0);
   const deoFwdDone = deoSchedules.reduce((s, d) => s + (d.forwardedFiles ?? 0), 0);
   const deoFwdTarget = deoSchedules.reduce((s, d) => s + (d.assignedForwarding ?? 0), 0);
+
+  const handleReconcileExcel = async () => {
+    setReconciling(true);
+    setExportNotice(null);
+    try {
+      const res = await apiClient.reconcileDeskFromExcel(token);
+      await onDataChanged();
+      const pendingHearing = Math.max(0, res.summary.combinedTotal - res.summary.combinedAttended);
+      setExportNotice(
+        `Hearing Totals reconciled from Excel: ${res.summary.combinedTotal.toLocaleString('en-IN')} Total Hearing · ${res.summary.combinedAttended.toLocaleString('en-IN')} Attended · ${pendingHearing.toLocaleString('en-IN')} Pending Hearing. Current Scanning, Uploading & Forwarding kept intact.`
+      );
+      window.setTimeout(() => setExportNotice(null), 5000);
+    } catch (err) {
+      setExportNotice(
+        err instanceof Error ? err.message : 'Unable to reconcile hearing totals from Excel.'
+      );
+    } finally {
+      setReconciling(false);
+    }
+  };
 
   const pipelineChartData = useMemo(
     () =>
@@ -91,19 +132,31 @@ export function SituationReportView({
     [desk, totalAttended]
   );
 
-  const attendancePieData = useMemo(
-    () => [
+  const attendancePieData = useMemo(() => {
+    return [
       { name: 'Mohd Suboor Khan, IAS (Attended)', value: desk.suboorBaselineAttended },
       { name: 'Saksham Bhatia, IAS (Attended)', value: desk.sakshamBaselineAttended },
-      { name: 'Absent / Unattended', value: totalAbsent },
-    ],
-    [desk.suboorBaselineAttended, desk.sakshamBaselineAttended, totalAbsent]
-  );
+      { name: 'Pending Hearing', value: totalPendingHearing },
+    ];
+  }, [
+    desk.suboorBaselineAttended,
+    desk.sakshamBaselineAttended,
+    totalPendingHearing,
+  ]);
 
   const shiftChartData = useMemo(() => {
-    const byDate = new Map<string, { date: string; Morning: number; Evening: number; Night: number }>();
+    const byDate = new Map<
+      string,
+      { date: string; Morning: number; Day: number; Evening: number; Night: number }
+    >();
     shiftLogs.forEach((l) => {
-      const entry = byDate.get(l.logDate) ?? { date: l.logDate, Morning: 0, Evening: 0, Night: 0 };
+      const entry = byDate.get(l.logDate) ?? {
+        date: l.logDate,
+        Morning: 0,
+        Day: 0,
+        Evening: 0,
+        Night: 0,
+      };
       entry[l.shift] += l.filesProcessed;
       byDate.set(l.logDate, entry);
     });
@@ -166,6 +219,7 @@ export function SituationReportView({
         deoSchedules,
         generatedBy: officerName,
         activeUnit,
+        excelSummary,
       });
       setExportNotice('Official multicolor SITREP PDF downloaded successfully.');
       window.setTimeout(() => setExportNotice(null), 4000);
@@ -175,7 +229,14 @@ export function SituationReportView({
   };
 
   const handleCopyText = async () => {
-    const text = buildSitrepPlainText(desk, lots, shiftLogs, handovers, deoSchedules);
+    const text = buildSitrepPlainText(
+      desk,
+      lots,
+      shiftLogs,
+      handovers,
+      deoSchedules,
+      excelSummary
+    );
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -187,6 +248,47 @@ export function SituationReportView({
 
   return (
     <div className="space-y-6">
+      {/* Excel Hearing Reconciliation Alert Banner */}
+      {anyOutOfSync && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-950 space-y-1">
+              <p className="font-semibold text-sm text-amber-900">
+                Situation Report Hearing Totals Are Out of Sync with Stored Excel
+              </p>
+              <p>
+                Stored Excel Registry holds{' '}
+                <strong className="font-mono">
+                  {excelSummary.combinedTotal.toLocaleString('en-IN')}
+                </strong>{' '}
+                Total Hearings (
+                <strong className="font-mono">
+                  {excelSummary.combinedAttended.toLocaleString('en-IN')}
+                </strong>{' '}
+                Attended ·{' '}
+                <strong className="font-mono">
+                  {Math.max(0, excelSummary.combinedTotal - excelSummary.combinedAttended).toLocaleString('en-IN')}
+                </strong>{' '}
+                Pending Hearing). Syncs hearing counts only — current Scanning, Uploading &amp;
+                Forwarding reports remain intact.
+              </p>
+            </div>
+          </div>
+          {canEdit && (
+            <button
+              type="button"
+              disabled={reconciling}
+              onClick={() => void handleReconcileExcel()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-amber-700 rounded-lg hover:bg-amber-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reconciling ? 'animate-spin' : ''}`} />
+              {reconciling ? 'Reconciling...' : 'Reconcile Hearing Totals from Excel'}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Executive Export Action Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -194,12 +296,28 @@ export function SituationReportView({
             Multicolor Situation Report (SITREP) & Official Exports
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Download a multi-page vector PDF with all charts and tables, export a 6-sheet Excel
-            report, or copy formatted executive summary text.
+            Download a multi-page vector PDF with all charts and tables, export an Excel report, or
+            copy formatted executive summary text.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {canEdit && excelSummary.hasRecords && (
+            <button
+              type="button"
+              disabled={reconciling}
+              onClick={() => void handleReconcileExcel()}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap disabled:opacity-60 ${
+                anyOutOfSync
+                  ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
+                  : 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
+              }`}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reconciling ? 'animate-spin' : ''}`} />
+              {reconciling ? 'Syncing Hearings...' : 'Reconcile Hearing Totals from Excel'}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void handleCopyText()}
@@ -218,7 +336,8 @@ export function SituationReportView({
                 shiftLogs,
                 handovers,
                 deoSchedules,
-                `${officerName} (${activeUnit})`
+                `${officerName} (${activeUnit})`,
+                excelSummary
               )
             }
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap"
@@ -281,7 +400,7 @@ export function SituationReportView({
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             <div className="rounded-xl p-4 bg-blue-50/70 border border-blue-200/80">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-800">
-                IAS Attended Baseline
+                IAS Hearing Summary{excelSummary.hasRecords ? ' (Excel)' : ''}
               </p>
               <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900">
                 {totalAttended.toLocaleString('en-IN')}
@@ -291,21 +410,25 @@ export function SituationReportView({
                 </span>
               </p>
               <p className="text-xs text-blue-800 mt-1 font-medium">
-                {((totalAttended / Math.max(1, totalBaseline)) * 100).toFixed(2)}% Overall
-                Attendance
+                {((totalAttended / Math.max(1, totalBaseline)) * 100).toFixed(2)}% Attended ·
+                Pending Hearing: {totalPendingHearing.toLocaleString('en-IN')}
               </p>
             </div>
 
             <div className="rounded-xl p-4 bg-emerald-50/70 border border-emerald-200/80">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">
-                Forwarded to DM, Nadia
+                Forwarded to DM &amp; Granted
               </p>
               <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-emerald-900">
                 {combinedDm.toLocaleString('en-IN')}
+                <span className="text-sm font-semibold text-amber-800">
+                  {' '}
+                  · {combinedGranted.toLocaleString('en-IN')} Granted
+                </span>
               </p>
               <p className="text-xs text-emerald-800 mt-1 font-medium">
-                {((combinedDm / Math.max(1, totalAttended)) * 100).toFixed(1)}% of Attended
-                Completed
+                {((combinedDm / Math.max(1, totalAttended)) * 100).toFixed(1)}% Fwd DM ·{' '}
+                {((combinedGranted / Math.max(1, totalAttended)) * 100).toFixed(1)}% Granted
               </p>
             </div>
 
@@ -350,7 +473,7 @@ export function SituationReportView({
               {/* Chart 1: Officer Comparison Grouped Bar */}
               <div className="border border-slate-200 rounded-xl p-5 bg-slate-50/40">
                 <h3 className="text-xs font-bold text-slate-800 mb-3">
-                  Chart A · 6-Stage Pipeline by IAS Hearing Officer
+                  Chart A · 7-Stage Pipeline by IAS Hearing Officer
                 </h3>
                 <div className="h-64 w-full">
                   <ResponsiveContainer width="100%" height="100%">
@@ -423,7 +546,7 @@ export function SituationReportView({
               {/* Chart 4: 24x7 Shift Throughput Stacked Bars */}
               <div className="border border-slate-200 rounded-xl p-5 bg-slate-50/40">
                 <h3 className="text-xs font-bold text-slate-800 mb-3">
-                  Chart D · 24×7 Morning / Evening / Night Shift Throughput
+                  Chart D · 24×7 Morning / Day / Evening / Night Shift Throughput
                 </h3>
                 {shiftChartData.length === 0 ? (
                   <div className="h-64 flex items-center justify-center text-xs text-slate-500">
@@ -439,6 +562,7 @@ export function SituationReportView({
                         <Tooltip />
                         <Legend wrapperStyle={{ fontSize: '11px' }} />
                         <Bar dataKey="Morning" stackId="s" fill="#2563EB" />
+                        <Bar dataKey="Day" stackId="s" fill="#059669" />
                         <Bar dataKey="Evening" stackId="s" fill="#D97706" />
                         <Bar dataKey="Night" stackId="s" fill="#7C3AED" radius={[3, 3, 0, 0]} />
                       </BarChart>
@@ -449,20 +573,44 @@ export function SituationReportView({
             </div>
           </section>
 
-          {/* Section 02: Completed IAS Hearing Baselines */}
+          {/* Section 02: Completed IAS Hearing Summary — Reconciled from Excel */}
           <section className="space-y-3">
-            <h2 className="text-sm font-bold text-slate-900 border-b border-slate-200 pb-2">
-              02. Completed IAS Hearing Baselines
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <h2 className="text-sm font-bold text-slate-900">
+                02. IAS Hearing Summary (Total Hearing, Attended &amp; Pending Hearing Reconciled from Excel)
+              </h2>
+              {excelSummary.hasRecords && (
+                <span
+                  className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                    anyOutOfSync ? 'text-amber-700' : 'text-emerald-700'
+                  }`}
+                >
+                  {anyOutOfSync ? (
+                    <>
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Excel Hearing Sync Pending ({excelSummary.combinedTotal.toLocaleString('en-IN')} rows)
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Hearings Reconciled with {excelSummary.combinedTotal.toLocaleString('en-IN')} Excel
+                      Records
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border border-slate-200">
                 <thead>
                   <tr className="bg-[#1E3A8A] text-white">
                     <th className="text-left py-2.5 px-3">IAS Hearing Officer</th>
-                    <th className="text-right py-2.5 px-3">Total Hearings</th>
+                    <th className="text-right py-2.5 px-3">Total Hearing</th>
                     <th className="text-right py-2.5 px-3">Attended</th>
-                    <th className="text-right py-2.5 px-3">Absent / Unattended</th>
+                    <th className="text-right py-2.5 px-3">Pending Hearing</th>
                     <th className="text-right py-2.5 px-3">Attendance %</th>
+                    <th className="text-right py-2.5 px-3">Pending Scanning</th>
+                    <th className="text-right py-2.5 px-3">Pending Uploading</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
@@ -476,11 +624,17 @@ export function SituationReportView({
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">
                       {desk.suboorBaselineAttended.toLocaleString('en-IN')}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-500">
-                      {(desk.suboorBaselineTotal - desk.suboorBaselineAttended).toLocaleString('en-IN')}
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-amber-700">
+                      {suboorPendingHearing.toLocaleString('en-IN')}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-blue-700">
                       {((desk.suboorBaselineAttended / Math.max(1, desk.suboorBaselineTotal)) * 100).toFixed(2)}%
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-700">
+                      {Math.max(0, desk.suboorBaselineAttended - desk.suboorScanning).toLocaleString('en-IN')}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-800">
+                      {Math.max(0, desk.suboorBaselineAttended - desk.suboorUploading).toLocaleString('en-IN')}
                     </td>
                   </tr>
                   <tr>
@@ -493,11 +647,17 @@ export function SituationReportView({
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">
                       {desk.sakshamBaselineAttended.toLocaleString('en-IN')}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-500">
-                      {(desk.sakshamBaselineTotal - desk.sakshamBaselineAttended).toLocaleString('en-IN')}
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-amber-700">
+                      {sakshamPendingHearing.toLocaleString('en-IN')}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-teal-700">
                       {((desk.sakshamBaselineAttended / Math.max(1, desk.sakshamBaselineTotal)) * 100).toFixed(2)}%
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-700">
+                      {Math.max(0, desk.sakshamBaselineAttended - desk.sakshamScanning).toLocaleString('en-IN')}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-800">
+                      {Math.max(0, desk.sakshamBaselineAttended - desk.sakshamUploading).toLocaleString('en-IN')}
                     </td>
                   </tr>
                   <tr className="bg-slate-50 font-semibold">
@@ -508,11 +668,17 @@ export function SituationReportView({
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                       {totalAttended.toLocaleString('en-IN')}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                      {totalAbsent.toLocaleString('en-IN')}
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-800">
+                      {totalPendingHearing.toLocaleString('en-IN')}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
                       {((totalAttended / Math.max(1, totalBaseline)) * 100).toFixed(2)}%
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-800">
+                      {Math.max(0, totalAttended - (desk.suboorScanning + desk.sakshamScanning)).toLocaleString('en-IN')}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-900">
+                      {Math.max(0, totalAttended - (desk.suboorUploading + desk.sakshamUploading)).toLocaleString('en-IN')}
                     </td>
                   </tr>
                 </tbody>
@@ -520,10 +686,10 @@ export function SituationReportView({
             </div>
           </section>
 
-          {/* Section 03: 6-Stage Pipeline Status Matrix */}
+          {/* Section 03: 7-Stage Pipeline Status Matrix */}
           <section className="space-y-3">
             <h2 className="text-sm font-bold text-slate-900 border-b border-slate-200 pb-2">
-              03. 6-Stage File Movement Pipeline Status
+              03. 7-Stage File Movement Pipeline Status
             </h2>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border border-slate-200">
@@ -534,43 +700,213 @@ export function SituationReportView({
                     <th className="text-right py-2.5 px-3">Mohd Suboor Khan, IAS</th>
                     <th className="text-right py-2.5 px-3">Saksham Bhatia, IAS</th>
                     <th className="text-right py-2.5 px-3">Combined Files</th>
+                    <th className="text-right py-2.5 px-3">Pending Queue</th>
                     <th className="text-right py-2.5 px-3">% of Attended</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {PIPELINE_STAGES.map((st) => {
+                  {PIPELINE_STAGES.map((st, idx) => {
                     const s = desk[st.suboorField];
                     const k = desk[st.sakshamField];
                     const tot = s + k;
+                    const prevStage = idx === 0 ? null : PIPELINE_STAGES[idx - 1];
+                    const upstream = prevStage
+                      ? desk[prevStage.suboorField] + desk[prevStage.sakshamField]
+                      : totalAttended;
+                    const pending = Math.max(0, upstream - tot);
                     const pct = (tot / Math.max(1, totalAttended)) * 100;
+                    const subRows =
+                      st.key === 'sib_investigated'
+                        ? [
+                            {
+                              code: '4A.',
+                              label: 'SIB Report (Old ≤ Sep 2026 & New)',
+                              unit: 'SIB Office',
+                              subVal: desk.suboorSibReport,
+                              sakVal: desk.sakshamSibReport,
+                            },
+                            {
+                              code: '4B.',
+                              label: 'SP/DCP Report (Required for > Sep 2026)',
+                              unit: 'SP / DCP Office',
+                              subVal: desk.suboorSpDcpReport,
+                              sakVal: desk.sakshamSpDcpReport,
+                            },
+                          ]
+                        : [];
                     return (
-                      <tr key={st.key}>
-                        <td className="py-2.5 px-3 font-semibold" style={{ color: st.colorHex }}>
-                          {st.order}. {st.label}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-600">{st.ownerUnit}</td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                          {s.toLocaleString('en-IN')}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                          {k.toLocaleString('en-IN')}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                          {tot.toLocaleString('en-IN')}
-                        </td>
-                        <td
-                          className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold"
-                          style={{ color: st.colorHex }}
-                        >
-                          {pct.toFixed(1)}%
-                        </td>
-                      </tr>
+                      <React.Fragment key={st.key}>
+                        <tr>
+                          <td className="py-2.5 px-3 font-semibold" style={{ color: st.colorHex }}>
+                            {st.order}. {st.label}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600">{st.ownerUnit}</td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            {s.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            {k.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
+                            {tot.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-700">
+                            {pending.toLocaleString('en-IN')}
+                          </td>
+                          <td
+                            className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold"
+                            style={{ color: st.colorHex }}
+                          >
+                            {pct.toFixed(1)}%
+                          </td>
+                        </tr>
+                        {subRows.map((sub) => {
+                          const subTot = sub.subVal + sub.sakVal;
+                          const subPct = (subTot / Math.max(1, totalAttended)) * 100;
+                          return (
+                            <tr key={sub.code} className="bg-teal-50/40">
+                              <td className="py-2 pl-6 pr-3 font-medium text-teal-900">
+                                {sub.code} {sub.label}
+                              </td>
+                              <td className="py-2 px-3 text-teal-700">{sub.unit}</td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800">
+                                {sub.subVal.toLocaleString('en-IN')}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800">
+                                {sub.sakVal.toLocaleString('en-IN')}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-teal-800">
+                                {subTot.toLocaleString('en-IN')}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-400">
+                                —
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-teal-700">
+                                {subPct.toFixed(1)}%
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </React.Fragment>
                     );
                   })}
                 </tbody>
               </table>
             </div>
+            {excelSummary.hasRecords && (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] bg-teal-50/60 border border-teal-200 rounded-lg p-3">
+                <div>
+                  <span className="text-slate-600">Excel Old Cases (&le; Sep 2026):</span>{' '}
+                  <strong className="font-mono text-emerald-800">
+                    {excelSummary.combinedSibSummary.oldCasesSep2026Count.toLocaleString('en-IN')}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-600">Both Reports Complete:</span>{' '}
+                  <strong className="font-mono text-blue-800">
+                    {excelSummary.combinedSibSummary.otherCasesBothCompleteCount.toLocaleString('en-IN')}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-600">Pending SP/DCP:</span>{' '}
+                  <strong className="font-mono text-amber-800">
+                    {excelSummary.combinedSibSummary.pendingSpDcpCount.toLocaleString('en-IN')}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-600">Pending SIB:</span>{' '}
+                  <strong className="font-mono text-amber-800">
+                    {excelSummary.combinedSibSummary.pendingSibCount.toLocaleString('en-IN')}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-600">Ready for Screening:</span>{' '}
+                  <strong className="font-mono text-violet-800">
+                    {excelSummary.combinedSibSummary.readyForNextStageCount.toLocaleString('en-IN')}
+                  </strong>
+                </div>
+              </div>
+            )}
+            {(() => {
+              const dmStat = deriveDmForwardingStatusFromDesk(desk);
+              return (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-indigo-50/70 border border-indigo-200 rounded-lg p-3">
+                  <div>
+                    <span className="text-slate-600">Citizenship Granted (Fwd DM):</span>{' '}
+                    <strong className="font-mono text-amber-800">
+                      {dmStat.citizenshipGranted.toLocaleString('en-IN')}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-600">Fwd to DM (Not Granted):</span>{' '}
+                    <strong className="font-mono text-emerald-800">
+                      {dmStat.forwardedDmNotGranted.toLocaleString('en-IN')}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-600">Total Already Fwd DM:</span>{' '}
+                    <strong className="font-mono text-slate-900">
+                      {dmStat.alreadyForwardedAll.toLocaleString('en-IN')}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-600">Pending to Fwd DM:</span>{' '}
+                    <strong className="font-mono text-indigo-800">
+                      {dmStat.pendingForwardToDm.toLocaleString('en-IN')}
+                    </strong>
+                    <span className="ml-1 text-[10px] text-indigo-700">
+                      (Excl. Fwd &amp; Granted)
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
           </section>
+
+          {/* Section 03B: GP / Municipality-Wise Hearing Reconciliation from Excel */}
+          {excelSummary.hasRecords && excelSummary.combinedGpBreakdown.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-sm font-bold text-slate-900 border-b border-slate-200 pb-2">
+                03B. GP / Municipality-Wise Hearing Reconciliation from Excel (
+                {excelSummary.combinedTotal.toLocaleString('en-IN')} Stored Cases)
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs border border-slate-200">
+                  <thead>
+                    <tr className="bg-blue-900 text-white">
+                      <th className="text-left py-2 px-3">GP / Municipality / Ward</th>
+                      <th className="text-right py-2 px-3">Total Hearing</th>
+                      <th className="text-right py-2 px-3">Attended</th>
+                      <th className="text-right py-2 px-3">Pending Hearing</th>
+                      <th className="text-right py-2 px-3">Attendance %</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {excelSummary.combinedGpBreakdown.slice(0, 15).map((g) => {
+                      const gpPendingHearing = Math.max(0, g.total - g.attended);
+                      return (
+                        <tr key={g.gp}>
+                          <td className="py-2 px-3 font-semibold text-slate-900">{g.gp}</td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {g.total.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-emerald-700">
+                            {g.attended.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-amber-700">
+                            {gpPendingHearing.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-slate-800">
+                            {((g.attended / Math.max(1, g.total)) * 100).toFixed(1)}%
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
 
           {/* Section 04: DEO-Wise Scanning & Uploading Output Report */}
           <section className="space-y-3">

@@ -6,13 +6,16 @@ import {
   OFFICE_NAME,
   PIPELINE_STAGES,
   PORTAL_TITLE,
+  deriveDmForwardingStatusFromDesk,
   formatOfficerName,
   formatReportDateDisplay,
   formatSavedTimestamp,
   formatStageLabel,
+  getFilenameDateTimeStamp,
   type DeoSchedule,
   type DeskState,
   type DispatchLot,
+  type ExcelReconciliationSummary,
   type ShiftHandover,
   type ShiftLog,
   type StakeholderUnit,
@@ -26,6 +29,7 @@ interface SitrepPdfParams {
   deoSchedules: DeoSchedule[];
   generatedBy: string;
   activeUnit: StakeholderUnit;
+  excelSummary?: ExcelReconciliationSummary;
 }
 
 type RGB = [number, number, number];
@@ -72,7 +76,7 @@ function drawPipelineGroupedBarChart(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
-  doc.text('Chart 1: 6-Stage Pipeline — IAS Officer Comparison', x + 4, y + 6);
+  doc.text('Chart 1: 7-Stage Pipeline — IAS Officer Comparison', x + 4, y + 6);
 
   // Legend
   doc.setFillColor(37, 99, 235);
@@ -195,7 +199,7 @@ function drawAttendanceStackedBars(
 
   rows.forEach((row) => {
     const pct = (row.attended / Math.max(1, row.total)) * 100;
-    const absent = Math.max(0, row.total - row.attended);
+    const pendingHearing = Math.max(0, row.total - row.attended);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(7.2);
     doc.setTextColor(30, 41, 59);
@@ -205,7 +209,7 @@ function drawAttendanceStackedBars(
     doc.setFontSize(6.8);
     doc.setTextColor(71, 85, 105);
     doc.text(
-      `Attended: ${row.attended.toLocaleString('en-IN')} (${pct.toFixed(1)}%) · Absent: ${absent.toLocaleString('en-IN')}`,
+      `Attended: ${row.attended.toLocaleString('en-IN')} (${pct.toFixed(1)}%) · Pending Hearing: ${pendingHearing.toLocaleString('en-IN')}`,
       barX + barW,
       curY,
       { align: 'right' }
@@ -240,22 +244,32 @@ function drawShiftThroughputChart(
 
   // Legend
   const legendItems: { label: string; rgb: RGB; offset: number }[] = [
-    { label: 'Morning', rgb: [37, 99, 235], offset: 52 },
-    { label: 'Evening', rgb: [217, 119, 6], offset: 33 },
-    { label: 'Night', rgb: [124, 58, 237], offset: 15 },
+    { label: 'Morning', rgb: [37, 99, 235], offset: 66 },
+    { label: 'Day', rgb: [5, 150, 105], offset: 47 },
+    { label: 'Evening', rgb: [217, 119, 6], offset: 31 },
+    { label: 'Night', rgb: [124, 58, 237], offset: 13 },
   ];
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.5);
+  doc.setFontSize(6.2);
   legendItems.forEach((it) => {
     doc.setFillColor(it.rgb[0], it.rgb[1], it.rgb[2]);
-    doc.rect(x + w - it.offset - 3.5, y + 3.4, 2.8, 2.8, 'F');
+    doc.rect(x + w - it.offset - 3.3, y + 3.4, 2.6, 2.6, 'F');
     doc.setTextColor(71, 85, 105);
     doc.text(it.label, x + w - it.offset, y + 5.7);
   });
 
-  const byDate = new Map<string, { date: string; Morning: number; Evening: number; Night: number }>();
+  const byDate = new Map<
+    string,
+    { date: string; Morning: number; Day: number; Evening: number; Night: number }
+  >();
   shiftLogs.forEach((l) => {
-    const entry = byDate.get(l.logDate) ?? { date: l.logDate, Morning: 0, Evening: 0, Night: 0 };
+    const entry = byDate.get(l.logDate) ?? {
+      date: l.logDate,
+      Morning: 0,
+      Day: 0,
+      Evening: 0,
+      Night: 0,
+    };
     entry[l.shift] += l.filesProcessed;
     byDate.set(l.logDate, entry);
   });
@@ -278,7 +292,7 @@ function drawShiftThroughputChart(
   const plotH = h - 24;
   const maxTotal = Math.max(
     10,
-    ...rows.map((r) => r.Morning + r.Evening + r.Night)
+    ...rows.map((r) => r.Morning + r.Day + r.Evening + r.Night)
   );
   const niceMax = Math.ceil(maxTotal / 50) * 50 || Math.ceil(maxTotal / 10) * 10;
 
@@ -300,6 +314,7 @@ function drawShiftThroughputChart(
 
     const segments: { val: number; rgb: RGB }[] = [
       { val: r.Morning, rgb: [37, 99, 235] },
+      { val: r.Day, rgb: [5, 150, 105] },
       { val: r.Evening, rgb: [217, 119, 6] },
       { val: r.Night, rgb: [124, 58, 237] },
     ];
@@ -311,7 +326,7 @@ function drawShiftThroughputChart(
       bottomY -= sh;
     });
 
-    const total = r.Morning + r.Evening + r.Night;
+    const total = r.Morning + r.Day + r.Evening + r.Night;
     doc.setFontSize(6);
     doc.setTextColor(15, 23, 42);
     doc.text(String(total), bx + barW / 2, bottomY - 1.2, { align: 'center' });
@@ -342,7 +357,7 @@ function drawStageCompletionFunnelChart(
   const labelW = 24;
   const barX = x + 4 + labelW;
   const barW = w - labelW - 22;
-  let curY = y + 13;
+  let curY = y + 11.5;
 
   PIPELINE_STAGES.forEach((st) => {
     const val = desk[st.suboorField] + desk[st.sakshamField];
@@ -350,23 +365,23 @@ function drawStageCompletionFunnelChart(
     const rgb = hexToRgb(st.colorHex);
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(6.6);
+    doc.setFontSize(6.4);
     doc.setTextColor(51, 65, 85);
-    doc.text(`${st.order}. ${st.shortLabel}`, x + 4, curY + 3.4);
+    doc.text(`${st.order}. ${st.shortLabel}`, x + 4, curY + 3.1);
 
     doc.setFillColor(226, 232, 240);
-    doc.roundedRect(barX, curY, barW, 4.4, 1, 1, 'F');
+    doc.roundedRect(barX, curY, barW, 4.0, 1, 1, 'F');
     if (pct > 0) {
       doc.setFillColor(rgb[0], rgb[1], rgb[2]);
-      doc.roundedRect(barX, curY, Math.max(1.5, (barW * pct) / 100), 4.4, 1, 1, 'F');
+      doc.roundedRect(barX, curY, Math.max(1.5, (barW * pct) / 100), 4.0, 1, 1, 'F');
     }
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.5);
+    doc.setFontSize(6.4);
     doc.setTextColor(rgb[0], rgb[1], rgb[2]);
-    doc.text(`${pct.toFixed(1)}%`, barX + barW + 2, curY + 3.4);
+    doc.text(`${pct.toFixed(1)}%`, barX + barW + 2, curY + 3.1);
 
-    curY += 7.2;
+    curY += 6.5;
   });
 }
 
@@ -378,6 +393,7 @@ export function exportSituationReportPdf({
   deoSchedules,
   generatedBy,
   activeUnit,
+  excelSummary,
 }: SitrepPdfParams): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -385,7 +401,11 @@ export function exportSituationReportPdf({
 
   const totalBaseline = desk.suboorBaselineTotal + desk.sakshamBaselineTotal;
   const totalAttended = desk.suboorBaselineAttended + desk.sakshamBaselineAttended;
+  const suboorPendingHearing = Math.max(0, desk.suboorBaselineTotal - desk.suboorBaselineAttended);
+  const sakshamPendingHearing = Math.max(0, desk.sakshamBaselineTotal - desk.sakshamBaselineAttended);
+  const totalPendingHearing = Math.max(0, totalBaseline - totalAttended);
   const combinedDm = desk.suboorForwardedDm + desk.sakshamForwardedDm;
+  const combinedGranted = desk.suboorCitizenshipGranted + desk.sakshamCitizenshipGranted;
   const openLots = lots.filter((l) => l.status === 'dispatched' || l.status === 'in_transit');
   const totalDeoTarget = deoSchedules.reduce((s, d) => s + d.assignedFiles, 0);
   const totalDeoDone = deoSchedules.reduce((s, d) => s + d.completedFiles, 0);
@@ -428,16 +448,16 @@ export function exportSituationReportPdf({
   // 4 Multicolor KPI Boxes
   const kpiCards: { label: string; value: string; sub: string; bg: RGB; accent: RGB }[] = [
     {
-      label: 'IAS ATTENDED BASELINE',
+      label: 'IAS HEARING SUMMARY',
       value: `${totalAttended.toLocaleString('en-IN')} / ${totalBaseline.toLocaleString('en-IN')}`,
-      sub: `${((totalAttended / Math.max(1, totalBaseline)) * 100).toFixed(2)}% Attendance`,
+      sub: `${((totalAttended / Math.max(1, totalBaseline)) * 100).toFixed(2)}% Att. · Pend: ${totalPendingHearing.toLocaleString('en-IN')}`,
       bg: [239, 246, 255],
       accent: [37, 99, 235],
     },
     {
-      label: 'FORWARDED TO DM, NADIA',
-      value: combinedDm.toLocaleString('en-IN'),
-      sub: `${((combinedDm / Math.max(1, totalAttended)) * 100).toFixed(1)}% of Attended`,
+      label: 'FWD TO DM & GRANTED',
+      value: `${combinedDm.toLocaleString('en-IN')} DM`,
+      sub: `Granted: ${combinedGranted.toLocaleString('en-IN')} (${((combinedGranted / Math.max(1, totalAttended)) * 100).toFixed(1)}%)`,
       bg: [236, 253, 245],
       accent: [5, 150, 105],
     },
@@ -482,42 +502,63 @@ export function exportSituationReportPdf({
     doc.text(card.sub, cx + 3, 58.5);
   });
 
-  // Section 01: Completed IAS Hearing Baselines Table
-  let y = drawSectionHeading(doc, '01', 'Completed IAS Hearing Baselines', 67, [37, 99, 235]);
+  // Section 01: IAS Hearing Summary Table (Reconciled from Excel)
+  let y = drawSectionHeading(
+    doc,
+    '01',
+    excelSummary?.hasRecords
+      ? `IAS Hearing Summary (Reconciled from ${excelSummary.combinedTotal.toLocaleString('en-IN')} Excel Records)`
+      : 'IAS Hearing Summary',
+    67,
+    [37, 99, 235]
+  );
   autoTable(doc, {
     startY: y,
     margin: { left: 14, right: 14 },
-    head: [['IAS Hearing Officer', 'Total Hearings', 'Attended', 'Absent / Unattended', 'Attendance %']],
+    head: [
+      [
+        'IAS Hearing Officer',
+        'Total Hearing',
+        'Attended',
+        'Pending Hearing',
+        'Attendance %',
+        'Pend. Scan / Up.',
+      ],
+    ],
     body: [
       [
         'Mohd Suboor Khan, IAS',
         desk.suboorBaselineTotal.toLocaleString('en-IN'),
         desk.suboorBaselineAttended.toLocaleString('en-IN'),
-        (desk.suboorBaselineTotal - desk.suboorBaselineAttended).toLocaleString('en-IN'),
+        suboorPendingHearing.toLocaleString('en-IN'),
         `${((desk.suboorBaselineAttended / Math.max(1, desk.suboorBaselineTotal)) * 100).toFixed(2)}%`,
+        `${Math.max(0, desk.suboorBaselineAttended - desk.suboorScanning).toLocaleString('en-IN')} / ${Math.max(0, desk.suboorBaselineAttended - desk.suboorUploading).toLocaleString('en-IN')}`,
       ],
       [
         'Saksham Bhatia, IAS',
         desk.sakshamBaselineTotal.toLocaleString('en-IN'),
         desk.sakshamBaselineAttended.toLocaleString('en-IN'),
-        (desk.sakshamBaselineTotal - desk.sakshamBaselineAttended).toLocaleString('en-IN'),
+        sakshamPendingHearing.toLocaleString('en-IN'),
         `${((desk.sakshamBaselineAttended / Math.max(1, desk.sakshamBaselineTotal)) * 100).toFixed(2)}%`,
+        `${Math.max(0, desk.sakshamBaselineAttended - desk.sakshamScanning).toLocaleString('en-IN')} / ${Math.max(0, desk.sakshamBaselineAttended - desk.sakshamUploading).toLocaleString('en-IN')}`,
       ],
       [
         'Combined Desk Total',
         totalBaseline.toLocaleString('en-IN'),
         totalAttended.toLocaleString('en-IN'),
-        (totalBaseline - totalAttended).toLocaleString('en-IN'),
+        totalPendingHearing.toLocaleString('en-IN'),
         `${((totalAttended / Math.max(1, totalBaseline)) * 100).toFixed(2)}%`,
+        `${Math.max(0, totalAttended - (desk.suboorScanning + desk.sakshamScanning)).toLocaleString('en-IN')} / ${Math.max(0, totalAttended - (desk.suboorUploading + desk.sakshamUploading)).toLocaleString('en-IN')}`,
       ],
     ],
-    headStyles: { fillColor: [30, 58, 138], textColor: 255, fontSize: 8, fontStyle: 'bold' },
-    styles: { fontSize: 8, cellPadding: 2.6, textColor: [30, 41, 59] },
+    headStyles: { fillColor: [30, 58, 138], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
+    styles: { fontSize: 7.5, cellPadding: 2.4, textColor: [30, 41, 59] },
     columnStyles: {
       1: { halign: 'right' },
       2: { halign: 'right', fontStyle: 'bold' },
-      3: { halign: 'right' },
+      3: { halign: 'right', fontStyle: 'bold' },
       4: { halign: 'right', fontStyle: 'bold' },
+      5: { halign: 'right' },
     },
     didParseCell(hook) {
       if (hook.section === 'body' && hook.row.index === 2) {
@@ -535,10 +576,65 @@ export function exportSituationReportPdf({
   drawAttendanceStackedBars(doc, desk, 14, y, 182, 54);
 
   // =========================================================================
-  // PAGE 2: 6-Stage Pipeline Matrix, Charts 3 & 4, and DEO Shift Schedule
+  // PAGE 2: 7-Stage Pipeline Matrix, Charts 3 & 4, and DEO Shift Schedule
   // =========================================================================
   doc.addPage();
-  y = drawSectionHeading(doc, '02', '6-Stage File Movement Pipeline Matrix', 16, [13, 148, 136]);
+  y = drawSectionHeading(doc, '02', '7-Stage File Movement Pipeline Matrix', 16, [13, 148, 136]);
+
+  const stageCombinedTotals = PIPELINE_STAGES.map(
+    (st) => desk[st.suboorField] + desk[st.sakshamField]
+  );
+
+  const matrixBody: string[][] = [];
+  const matrixMeta: { colorHex: string; isSubRow: boolean }[] = [];
+
+  PIPELINE_STAGES.forEach((st, idx) => {
+    const s = desk[st.suboorField];
+    const k = desk[st.sakshamField];
+    const tot = s + k;
+    const upstream = idx === 0 ? totalAttended : stageCombinedTotals[idx - 1];
+    const pending = Math.max(0, upstream - tot);
+    matrixBody.push([
+      `${st.order}. ${st.label}`,
+      st.ownerUnit,
+      s.toLocaleString('en-IN'),
+      k.toLocaleString('en-IN'),
+      tot.toLocaleString('en-IN'),
+      pending.toLocaleString('en-IN'),
+      `${((tot / Math.max(1, totalAttended)) * 100).toFixed(1)}%`,
+    ]);
+    matrixMeta.push({ colorHex: st.colorHex, isSubRow: false });
+
+    if (st.key === 'sib_investigated') {
+      const sibSub = desk.suboorSibReport;
+      const sibSak = desk.sakshamSibReport;
+      const sibTot = sibSub + sibSak;
+      matrixBody.push([
+        '   4A. SIB Report (Old <= Sep 2026 & New)',
+        'SIB Office',
+        sibSub.toLocaleString('en-IN'),
+        sibSak.toLocaleString('en-IN'),
+        sibTot.toLocaleString('en-IN'),
+        '—',
+        `${((sibTot / Math.max(1, totalAttended)) * 100).toFixed(1)}%`,
+      ]);
+      matrixMeta.push({ colorHex: '#0F766E', isSubRow: true });
+
+      const spSub = desk.suboorSpDcpReport;
+      const spSak = desk.sakshamSpDcpReport;
+      const spTot = spSub + spSak;
+      matrixBody.push([
+        '   4B. SP/DCP Report (> Sep 2026 Req.)',
+        'SP / DCP Office',
+        spSub.toLocaleString('en-IN'),
+        spSak.toLocaleString('en-IN'),
+        spTot.toLocaleString('en-IN'),
+        '—',
+        `${((spTot / Math.max(1, totalAttended)) * 100).toFixed(1)}%`,
+      ]);
+      matrixMeta.push({ colorHex: '#0F766E', isSubRow: true });
+    }
+  });
 
   autoTable(doc, {
     startY: y,
@@ -550,42 +646,59 @@ export function exportSituationReportPdf({
         'Mohd Suboor Khan, IAS',
         'Saksham Bhatia, IAS',
         'Combined',
-        '% of Attended',
+        'Pending',
+        '% Attended',
       ],
     ],
-    body: PIPELINE_STAGES.map((st) => {
-      const s = desk[st.suboorField];
-      const k = desk[st.sakshamField];
-      const tot = s + k;
-      return [
-        `${st.order}. ${st.label}`,
-        st.ownerUnit,
-        s.toLocaleString('en-IN'),
-        k.toLocaleString('en-IN'),
-        tot.toLocaleString('en-IN'),
-        `${((tot / Math.max(1, totalAttended)) * 100).toFixed(1)}%`,
-      ];
-    }),
-    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8, fontStyle: 'bold' },
-    styles: { fontSize: 8, cellPadding: 2.6 },
+    body: matrixBody,
+    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
+    styles: { fontSize: 7.4, cellPadding: 2.1 },
     columnStyles: {
       2: { halign: 'right' },
       3: { halign: 'right' },
       4: { halign: 'right', fontStyle: 'bold' },
-      5: { halign: 'right', fontStyle: 'bold' },
+      5: { halign: 'right' },
+      6: { halign: 'right', fontStyle: 'bold' },
     },
     didParseCell(hook) {
-      if (hook.section === 'body' && hook.column.index === 0) {
-        const st = PIPELINE_STAGES[hook.row.index];
-        if (st) {
-          hook.cell.styles.textColor = hexToRgb(st.colorHex);
+      if (hook.section === 'body') {
+        const meta = matrixMeta[hook.row.index];
+        if (meta?.isSubRow) {
+          hook.cell.styles.fillColor = [240, 253, 250];
+        }
+        if (hook.column.index === 0 && meta) {
+          hook.cell.styles.textColor = hexToRgb(meta.colorHex);
           hook.cell.styles.fontStyle = 'bold';
         }
       }
     },
   });
 
-  y = getLastTableY(doc, 80) + 7;
+  y = getLastTableY(doc, 80) + 5;
+  if (excelSummary?.hasRecords) {
+    const ss = excelSummary.combinedSibSummary;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(15, 118, 110);
+    doc.text(
+      `Excel Stage 4 Classification: Old Cases (<= Sep 2026) ${ss.oldCasesSep2026Count.toLocaleString('en-IN')}  |  Both SIB + SP/DCP Complete ${ss.otherCasesBothCompleteCount.toLocaleString('en-IN')}  |  Pending SP/DCP ${ss.pendingSpDcpCount.toLocaleString('en-IN')}  |  Pending SIB ${ss.pendingSibCount.toLocaleString('en-IN')}  |  Ready for Screening ${ss.readyForNextStageCount.toLocaleString('en-IN')}`,
+      14,
+      y
+    );
+    y += 5;
+  } else {
+    y += 2;
+  }
+  const dmStatPdf = deriveDmForwardingStatusFromDesk(desk);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(55, 48, 163);
+  doc.text(
+    `DM Forwarding Status: Citizenship Granted (Already Fwd DM) ${dmStatPdf.citizenshipGranted.toLocaleString('en-IN')}  |  Fwd to DM (Not Granted) ${dmStatPdf.forwardedDmNotGranted.toLocaleString('en-IN')}  |  Total Already Fwd DM ${dmStatPdf.alreadyForwardedAll.toLocaleString('en-IN')}  |  Pending to Forward to DM ${dmStatPdf.pendingForwardToDm.toLocaleString('en-IN')} (Excl. Fwd & Granted)`,
+    14,
+    y
+  );
+  y += 5;
 
   // Charts 3 & 4 side by side
   drawShiftThroughputChart(doc, shiftLogs, 14, y, 89, 59);
@@ -775,6 +888,45 @@ export function exportSituationReportPdf({
     y += 14;
   }
 
+  // Section 07: GP / Municipality-Wise Hearing Reconciliation Summary (from Excel)
+  if (excelSummary && excelSummary.combinedGpBreakdown.length > 0) {
+    if (y > 205) {
+      doc.addPage();
+      y = 16;
+    }
+    y = drawSectionHeading(
+      doc,
+      '07',
+      `GP / Municipality-Wise Hearing Reconciliation from Excel (${excelSummary.combinedTotal.toLocaleString('en-IN')} Cases)`,
+      y,
+      [30, 58, 138]
+    );
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 14, right: 14 },
+      head: [['GP / Municipality / Ward', 'Total Hearing', 'Attended', 'Pending Hearing', 'Attendance %']],
+      body: excelSummary.combinedGpBreakdown.slice(0, 16).map((g) => {
+        const gpPending = Math.max(0, g.total - g.attended);
+        return [
+          g.gp,
+          g.total.toLocaleString('en-IN'),
+          g.attended.toLocaleString('en-IN'),
+          gpPending.toLocaleString('en-IN'),
+          `${((g.attended / Math.max(1, g.total)) * 100).toFixed(1)}%`,
+        ];
+      }),
+      headStyles: { fillColor: [30, 58, 138], textColor: 255, fontSize: 7.4, fontStyle: 'bold' },
+      styles: { fontSize: 7.2, cellPadding: 2.1 },
+      columnStyles: {
+        1: { halign: 'right' },
+        2: { halign: 'right', fontStyle: 'bold' },
+        3: { halign: 'right', fontStyle: 'bold' },
+        4: { halign: 'right' },
+      },
+    });
+    y = getLastTableY(doc, y + 30) + 6;
+  }
+
   // Official Sign-Off Block at bottom of final page
   const sigY = Math.max(y + 16, pageHeight - 42);
   if (sigY > pageHeight - 25) {
@@ -813,6 +965,6 @@ export function exportSituationReportPdf({
     doc.text(`Page ${p} of ${totalPages}`, pageWidth - 14, pageHeight - 8, { align: 'right' });
   }
 
-  const dateTag = desk.reportDate || 'saved';
-  doc.save(`CAA_Hearing_Monitoring_SITREP_${dateTag}.pdf`);
+  const stamp = getFilenameDateTimeStamp();
+  doc.save(`CAA Hearing Monitoring Report-${stamp}.pdf`);
 }

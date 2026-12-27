@@ -32,7 +32,7 @@
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "PII-isolated authenticated user profile for CAA Desk officers.",
+      "description": "PII-isolated authenticated user profile for CAA Desk officers and DEOs.",
       "type": "object",
       "properties": {
         "uid": {
@@ -74,7 +74,7 @@
     },
     "DeskState": {
       "title": "DeskState",
-      "description": "Master state document for Ranaghat-I BDO Office CAA Desk including IAS baselines and live 6-stage pipeline counters.",
+      "description": "Master reconciled state document for Ranaghat-I BDO Office CAA Desk including IAS baselines and live 6-stage pipeline counters.",
       "type": "object",
       "properties": {
         "deskId": {
@@ -94,9 +94,14 @@
           "type": "string",
           "maxLength": 80
         },
+        "reportDate": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
         "activeShift": {
           "type": "string",
-          "enum": ["Morning", "Evening", "Night"]
+          "enum": ["Morning", "Day", "Evening", "Night"]
         },
         "suboorBaselineTotal": {
           "type": "integer"
@@ -122,10 +127,19 @@
         "suboorSibInvestigated": {
           "type": "integer"
         },
+        "suboorSibReport": {
+          "type": "integer"
+        },
+        "suboorSpDcpReport": {
+          "type": "integer"
+        },
         "suboorScreening": {
           "type": "integer"
         },
         "suboorForwardedDm": {
+          "type": "integer"
+        },
+        "suboorCitizenshipGranted": {
           "type": "integer"
         },
         "sakshamScanning": {
@@ -140,11 +154,24 @@
         "sakshamSibInvestigated": {
           "type": "integer"
         },
+        "sakshamSibReport": {
+          "type": "integer"
+        },
+        "sakshamSpDcpReport": {
+          "type": "integer"
+        },
         "sakshamScreening": {
           "type": "integer"
         },
         "sakshamForwardedDm": {
           "type": "integer"
+        },
+        "sakshamCitizenshipGranted": {
+          "type": "integer"
+        },
+        "categorySummary": {
+          "type": "object",
+          "description": "Optional aggregate applicant category breakdown (suboor & saksham) across Normal, Rescheduled Normal, Deficiency Before Verification, and Deficiency After Verification."
         },
         "lastUpdatedBy": {
           "type": "string",
@@ -168,6 +195,7 @@
         "officeName",
         "district",
         "portalTitle",
+        "reportDate",
         "activeShift",
         "suboorBaselineTotal",
         "suboorBaselineAttended",
@@ -191,9 +219,56 @@
         "updatedAt"
       ]
     },
+    "PortalSettings": {
+      "title": "PortalSettings",
+      "description": "Admin-managed portal configuration including hidden navigation tabs and canonical portal URL metadata.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hiddenNavTabs": {
+          "type": "array"
+        },
+        "activePath": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "retiredPaths": {
+          "type": "array"
+        },
+        "resetCount": {
+          "type": "integer"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "hiddenNavTabs",
+        "activePath",
+        "retiredPaths",
+        "resetCount",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "DeskMember": {
       "title": "DeskMember",
-      "description": "Approved stakeholder member with unit assignment (PII-free operational roster).",
+      "description": "Approved stakeholder member with access level, unit assignment, and optional DEO name (PII-free operational roster).",
       "type": "object",
       "properties": {
         "uid": {
@@ -222,6 +297,14 @@
           "type": "string",
           "enum": ["operator", "coordinator", "admin"]
         },
+        "accessLevel": {
+          "type": "string",
+          "enum": ["admin", "full", "view", "deo"]
+        },
+        "deoName": {
+          "type": "string",
+          "maxLength": 120
+        },
         "status": {
           "type": "string",
           "enum": ["active", "revoked"]
@@ -239,7 +322,20 @@
           "format": "date-time"
         }
       },
-      "required": ["uid", "deskId", "displayName", "designation", "unit", "role", "status", "approvedBy", "createdAt", "updatedAt"]
+      "required": [
+        "uid",
+        "deskId",
+        "displayName",
+        "designation",
+        "unit",
+        "role",
+        "accessLevel",
+        "deoName",
+        "status",
+        "approvedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "MemberRequest": {
       "title": "MemberRequest",
@@ -273,6 +369,10 @@
           "type": "string",
           "enum": ["BDO Desk", "IAS Nodal", "SIB Office", "Screening Cell", "DM Office Nadia"]
         },
+        "requestedAccessLevel": {
+          "type": "string",
+          "enum": ["view", "full", "deo"]
+        },
         "note": {
           "type": "string",
           "maxLength": 300
@@ -290,7 +390,357 @@
           "format": "date-time"
         }
       },
-      "required": ["uid", "deskId", "displayName", "email", "designation", "requestedUnit", "note", "status", "createdAt", "updatedAt"]
+      "required": [
+        "uid",
+        "deskId",
+        "displayName",
+        "email",
+        "designation",
+        "requestedUnit",
+        "requestedAccessLevel",
+        "note",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeoRosterDoc": {
+      "title": "DeoRosterDoc",
+      "description": "Registered Data Entry Operator directory entry used across DEO schedules and attendance.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "roleTitle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "displayName",
+        "roleTitle",
+        "isActive",
+        "notes",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeoScheduleDoc": {
+      "title": "DeoScheduleDoc",
+      "description": "DEO shift assignment, duty targets, and live Scanning/Uploading/Forwarding progress reconciled with DeskState.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scheduleDate": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "deoName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "shift": {
+          "type": "string",
+          "enum": ["Morning", "Day", "Evening", "Night"]
+        },
+        "duties": {
+          "type": "array"
+        },
+        "iasOfficer": {
+          "type": "string",
+          "enum": ["suboor", "saksham", "combined"]
+        },
+        "assignedFiles": {
+          "type": "integer"
+        },
+        "completedFiles": {
+          "type": "integer"
+        },
+        "assignedScanning": {
+          "type": "integer"
+        },
+        "assignedUploading": {
+          "type": "integer"
+        },
+        "assignedForwarding": {
+          "type": "integer"
+        },
+        "scannedFiles": {
+          "type": "integer"
+        },
+        "uploadedFiles": {
+          "type": "integer"
+        },
+        "forwardedFiles": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "on_duty", "completed"]
+        },
+        "workstation": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "remarks": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "scheduleDate",
+        "deoName",
+        "shift",
+        "duties",
+        "iasOfficer",
+        "assignedFiles",
+        "completedFiles",
+        "assignedScanning",
+        "assignedUploading",
+        "assignedForwarding",
+        "scannedFiles",
+        "uploadedFiles",
+        "forwardedFiles",
+        "status",
+        "workstation",
+        "remarks",
+        "createdByUid",
+        "createdByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeoAttendanceDoc": {
+      "title": "DeoAttendanceDoc",
+      "description": "DEO shift check-in and check-out attendance record with server timestamps.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "attendanceDate": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "deoAccountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deoName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "shift": {
+          "type": "string",
+          "enum": ["Morning", "Day", "Evening", "Night"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Present", "Checked Out"]
+        },
+        "checkInAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "checkOutAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "workstation": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "remarks": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "recordedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordedByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "attendanceDate",
+        "deoAccountId",
+        "deoName",
+        "shift",
+        "status",
+        "checkInAtIso",
+        "checkOutAtIso",
+        "workstation",
+        "remarks",
+        "recordedByUid",
+        "recordedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MorningSnapshotDoc": {
+      "title": "MorningSnapshotDoc",
+      "description": "Morning-to-Morning starting baseline snapshot for Daily Increment Report tracking.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "snapshotDate": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "shiftLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "suboorScanning": {
+          "type": "integer"
+        },
+        "suboorUploading": {
+          "type": "integer"
+        },
+        "suboorForwardedSib": {
+          "type": "integer"
+        },
+        "suboorForwardedDm": {
+          "type": "integer"
+        },
+        "suboorCitizenshipGranted": {
+          "type": "integer"
+        },
+        "sakshamScanning": {
+          "type": "integer"
+        },
+        "sakshamUploading": {
+          "type": "integer"
+        },
+        "sakshamForwardedSib": {
+          "type": "integer"
+        },
+        "sakshamForwardedDm": {
+          "type": "integer"
+        },
+        "sakshamCitizenshipGranted": {
+          "type": "integer"
+        },
+        "capturedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "capturedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "capturedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "source": {
+          "type": "string",
+          "enum": ["auto_baseline", "auto_morning", "manual"]
+        },
+        "remarks": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "snapshotDate",
+        "shiftLabel",
+        "suboorScanning",
+        "suboorUploading",
+        "suboorForwardedSib",
+        "sakshamScanning",
+        "sakshamUploading",
+        "sakshamForwardedSib",
+        "capturedBy",
+        "capturedByUid",
+        "capturedAtIso",
+        "source",
+        "remarks",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "DispatchLot": {
       "title": "DispatchLot",
@@ -318,11 +768,11 @@
         },
         "fromStage": {
           "type": "string",
-          "enum": ["scanning", "uploading", "forwarded_sib", "sib_investigated", "screening", "forwarded_dm"]
+          "enum": ["scanning", "uploading", "forwarded_sib", "sib_investigated", "screening", "forwarded_dm", "citizenship_granted"]
         },
         "toStage": {
           "type": "string",
-          "enum": ["scanning", "uploading", "forwarded_sib", "sib_investigated", "screening", "forwarded_dm"]
+          "enum": ["scanning", "uploading", "forwarded_sib", "sib_investigated", "screening", "forwarded_dm", "citizenship_granted"]
         },
         "fileCount": {
           "type": "integer"
@@ -401,7 +851,7 @@
     },
     "ShiftLog": {
       "title": "ShiftLog",
-      "description": "24x7 Morning/Evening/Night shift file movement log synchronized atomically with DeskState.",
+      "description": "24x7 Morning/Day/Evening/Night shift file movement log synchronized atomically with DeskState.",
       "type": "object",
       "properties": {
         "deskId": {
@@ -416,7 +866,7 @@
         },
         "shift": {
           "type": "string",
-          "enum": ["Morning", "Evening", "Night"]
+          "enum": ["Morning", "Day", "Evening", "Night"]
         },
         "iasOfficer": {
           "type": "string",
@@ -424,7 +874,7 @@
         },
         "stage": {
           "type": "string",
-          "enum": ["scanning", "uploading", "forwarded_sib", "sib_investigated", "screening", "forwarded_dm"]
+          "enum": ["scanning", "uploading", "forwarded_sib", "sib_investigated", "screening", "forwarded_dm", "citizenship_granted"]
         },
         "filesProcessed": {
           "type": "integer"
@@ -440,6 +890,13 @@
         "remarks": {
           "type": "string",
           "maxLength": 500
+        },
+        "deoName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "autoForwardedSib": {
+          "type": "boolean"
         },
         "createdByUid": {
           "type": "string",
@@ -465,6 +922,8 @@
         "unit",
         "memoRef",
         "remarks",
+        "deoName",
+        "autoForwardedSib",
         "createdByUid",
         "createdByName",
         "createdAt"
@@ -487,11 +946,11 @@
         },
         "outgoingShift": {
           "type": "string",
-          "enum": ["Morning", "Evening", "Night"]
+          "enum": ["Morning", "Day", "Evening", "Night"]
         },
         "incomingShift": {
           "type": "string",
-          "enum": ["Morning", "Evening", "Night"]
+          "enum": ["Morning", "Day", "Evening", "Night"]
         },
         "unit": {
           "type": "string",
@@ -620,11 +1079,39 @@
         "mappedForwardedDm": {
           "type": "integer"
         },
+        "mappedCitizenshipGranted": {
+          "type": "integer"
+        },
         "syncAppliedToPipeline": {
           "type": "boolean"
         },
+        "archivedRecordCount": {
+          "type": "integer"
+        },
+        "updatedRecordCount": {
+          "type": "integer"
+        },
+        "addedRecordCount": {
+          "type": "integer"
+        },
+        "preservedRecordCount": {
+          "type": "integer"
+        },
+        "mergeMode": {
+          "type": "string",
+          "enum": ["merge_append", "update_existing_only", "replace_officer"]
+        },
         "chunkCount": {
           "type": "integer"
+        },
+        "applicantCategory": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "rescheduled_normal",
+            "deficiency_before_verification",
+            "deficiency_after_verification"
+          ]
         },
         "mappingSummary": {
           "type": "string",
@@ -663,6 +1150,11 @@
         "mappedScreening",
         "mappedForwardedDm",
         "syncAppliedToPipeline",
+        "archivedRecordCount",
+        "updatedRecordCount",
+        "addedRecordCount",
+        "preservedRecordCount",
+        "mergeMode",
         "chunkCount",
         "mappingSummary",
         "gpBreakdownSummary",
@@ -707,6 +1199,10 @@
         "createdAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
@@ -717,7 +1213,192 @@
         "recordCount",
         "records",
         "importedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExcelRollbackChunk": {
+      "title": "ExcelRollbackChunk",
+      "description": "Delta rollback chunk storing added IDs, pre-merge records, and prior desk counts so the last merged Excel import can be deleted cleanly.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "importId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "iasOfficer": {
+          "type": "string",
+          "enum": ["suboor", "saksham"]
+        },
+        "chunkIndex": {
+          "type": "integer"
+        },
+        "mergeMode": {
+          "type": "string",
+          "enum": ["merge_append", "update_existing_only", "replace_officer"]
+        },
+        "addedAppIds": {
+          "type": "array"
+        },
+        "previousRecords": {
+          "type": "array"
+        },
+        "prevDeskSnapshot": {
+          "type": "object"
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "importId",
+        "iasOfficer",
+        "chunkIndex",
+        "mergeMode",
+        "addedAppIds",
+        "previousRecords",
+        "createdByUid",
         "createdAt"
+      ]
+    },
+    "CallingQueueChunk": {
+      "title": "CallingQueueChunk",
+      "description": "Slim calling-only batch (max 100 entries) exposing strictly Category, Applicant Name, and Contact No for Absentee, Deficiency Before Verification, and Deficiency After Verification applicants.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "integer"
+        },
+        "recordCount": {
+          "type": "integer"
+        },
+        "items": {
+          "type": "array"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "chunkIndex",
+        "recordCount",
+        "items",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CallingLog": {
+      "title": "CallingLog",
+      "description": "Individual calling outcome and remarks recorded by a caller for Absentee, Deficiency Before Verification, or Deficiency After Verification applicants.",
+      "type": "object",
+      "properties": {
+        "deskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "appId": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "iasOfficer": {
+          "type": "string",
+          "enum": ["suboor", "saksham"]
+        },
+        "applicantName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "mobileNo": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "rescheduled_normal",
+            "deficiency_before_verification",
+            "deficiency_after_verification"
+          ]
+        },
+        "callOutcome": {
+          "type": "string",
+          "enum": ["attended", "not_received", "will_attend_next_day"]
+        },
+        "remarks": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "callerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "callDate": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "calledAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "syncedToRegistry": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deskId",
+        "appId",
+        "iasOfficer",
+        "applicantName",
+        "mobileNo",
+        "category",
+        "callOutcome",
+        "remarks",
+        "callerName",
+        "callDate",
+        "calledAtIso",
+        "syncedToRegistry",
+        "createdAt",
+        "updatedAt"
       ]
     }
   },
@@ -736,15 +1417,35 @@
     },
     "/desks/{deskId}/portalState/{stateId}": {
       "schema": { "$ref": "#/entities/DeskState" },
-      "description": "Canonical Web Reporting Portal IAS hearing baselines and 6-stage pipeline counters isolated from legacy root fields."
+      "description": "Canonical reconciled IAS hearing baselines and 6-stage pipeline counters."
+    },
+    "/desks/{deskId}/portalSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PortalSettings" },
+      "description": "Admin-managed sidebar visibility and canonical portal URL configuration."
     },
     "/desks/{deskId}/members/{memberId}": {
       "schema": { "$ref": "#/entities/DeskMember" },
-      "description": "Master Gate stakeholder membership roster with unit roles."
+      "description": "Master Gate stakeholder membership roster with access levels and units."
     },
     "/desks/{deskId}/memberRequests/{requestId}": {
       "schema": { "$ref": "#/entities/MemberRequest" },
-      "description": "Pending stakeholder unit access requests awaiting admin review."
+      "description": "Pending stakeholder access requests awaiting admin review."
+    },
+    "/desks/{deskId}/deoRoster/{deoId}": {
+      "schema": { "$ref": "#/entities/DeoRosterDoc" },
+      "description": "Registered Data Entry Operator directory feeding schedule and attendance dropdowns."
+    },
+    "/desks/{deskId}/deoSchedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/DeoScheduleDoc" },
+      "description": "DEO shift schedules and live Scanning/Uploading/Forwarding progress."
+    },
+    "/desks/{deskId}/deoAttendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/DeoAttendanceDoc" },
+      "description": "DEO shift check-in and check-out attendance register with timestamps."
+    },
+    "/desks/{deskId}/morningSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/MorningSnapshotDoc" },
+      "description": "Morning-to-Morning daily baseline snapshots for Daily Increment Reports."
     },
     "/desks/{deskId}/dispatchLots/{lotId}": {
       "schema": { "$ref": "#/entities/DispatchLot" },
@@ -752,7 +1453,7 @@
     },
     "/desks/{deskId}/shiftLogs/{logId}": {
       "schema": { "$ref": "#/entities/ShiftLog" },
-      "description": "24x7 Morning, Evening, and Night shift file movement logs."
+      "description": "24x7 Morning, Day, Evening, and Night shift file movement logs."
     },
     "/desks/{deskId}/handovers/{handoverId}": {
       "schema": { "$ref": "#/entities/ShiftHandover" },
@@ -765,6 +1466,18 @@
     "/desks/{deskId}/caseChunks/{chunkId}": {
       "schema": { "$ref": "#/entities/CaseChunk" },
       "description": "Chunked case registry batches (<=100 rows each) from mapped IAS Excel workbooks."
+    },
+    "/desks/{deskId}/excelRollbackChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ExcelRollbackChunk" },
+      "description": "Delta rollback chunks allowing the last merged Excel import to be undone cleanly."
+    },
+    "/desks/{deskId}/callingQueueChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CallingQueueChunk" },
+      "description": "Slim calling-only batches (<=100 entries each) exposing only Category, Applicant Name, and Contact No for Absentee and Deficiency callers."
+    },
+    "/desks/{deskId}/callingLogs/{logId}": {
+      "schema": { "$ref": "#/entities/CallingLog" },
+      "description": "Recorded call outcomes (Attended, Not Received, Will attend next day), remarks, and caller name for Absentee Calling Report."
     }
   }
 }
