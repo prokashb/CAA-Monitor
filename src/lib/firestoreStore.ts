@@ -6124,7 +6124,7 @@ export async function updateCaseRecordInFirestore(
       nextDesk.updatedAtIso = new Date().toISOString();
 
       if (session.accessLevel === 'deo') {
-        // DEO-scoped allowed keys in firestore.rules
+        // DEO-scoped allowed keys in Supabase RLS policies
         batch.update(liveRef, {
           suboorBaselineAttended: nextDesk.suboorBaselineAttended,
           sakshamBaselineAttended: nextDesk.sakshamBaselineAttended,
