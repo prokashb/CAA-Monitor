@@ -3568,23 +3568,35 @@ async function startServer() {
     });
   });
 
-  // Load public Supabase client config from environment variables for the standalone Calling Desk HTML & proxy
-  const supaUrlEnv = (
-    process.env.VITE_SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  const supaAnonEnv = (
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+  const stripQuotes = (v: string | undefined) =>
+    typeof v === 'string' ? v.trim().replace(/^['"]+|['"]+$/g, '').trim() : '';
+  const rawSupaUrlEnv =
+    stripQuotes(process.env.VITE_SUPABASE_URL) ||
+    stripQuotes(process.env.NEXT_PUBLIC_SUPABASE_URL) ||
+    stripQuotes(process.env.SUPABASE_URL);
+  let supaUrlEnv = '';
+  if (rawSupaUrlEnv && !/^(your|replace|example|<|\$)/i.test(rawSupaUrlEnv)) {
+    const candidate = /^https?:\/\//i.test(rawSupaUrlEnv)
+      ? rawSupaUrlEnv
+      : `https://${rawSupaUrlEnv}`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        const cleanPath = parsed.pathname
+          .replace(/\/+$/, '')
+          .replace(/\/(rest|auth|realtime|storage|functions|graphql)\/v\d+$/i, '');
+        supaUrlEnv = `${parsed.origin}${cleanPath}`;
+      }
+    } catch {
+      supaUrlEnv = '';
+    }
+  }
+  const supaAnonEnv =
+    stripQuotes(process.env.VITE_SUPABASE_ANON_KEY) ||
+    stripQuotes(process.env.VITE_SUPABASE_PUBLISHABLE_KEY) ||
+    stripQuotes(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) ||
+    stripQuotes(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) ||
+    stripQuotes(process.env.SUPABASE_ANON_KEY);
   const publicSupabaseCfg =
     supaUrlEnv && supaAnonEnv ? { url: supaUrlEnv, anonKey: supaAnonEnv } : null;
 

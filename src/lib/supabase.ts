@@ -2,36 +2,109 @@ import { createClient, type SupabaseClient, type User as SupabaseAuthUser } from
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'prokashbarman@gmail.com';
 
-function readEnv(names: string[]): string {
-  const metaEnv = (typeof import.meta !== 'undefined' && import.meta.env
-    ? (import.meta.env as Record<string, string | undefined>)
-    : {}) as Record<string, string | undefined>;
-  const procEnv =
-    typeof process !== 'undefined' && process.env
-      ? (process.env as Record<string, string | undefined>)
-      : {};
-  for (const name of names) {
-    const val = (metaEnv[name] ?? procEnv[name] ?? '').trim();
-    if (val) return val;
-  }
-  return '';
+function stripQuotes(val: string | undefined): string {
+  if (typeof val !== 'string') return '';
+  return val
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
 }
 
-export const SUPABASE_URL = readEnv(['VITE_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_URL']);
-export const SUPABASE_ANON_KEY = readEnv([
-  'VITE_SUPABASE_ANON_KEY',
-  'VITE_SUPABASE_PUBLISHABLE_KEY',
-  'NEXT_PUBLIC_SUPABASE_ANON_KEY',
-  'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
-]);
+function readProcessEnv(name: string): string {
+  if (typeof process === 'undefined' || !process.env) return '';
+  return stripQuotes(process.env[name]);
+}
+
+function normalizeSupabaseUrl(raw: string): { url: string; error: string | null } {
+  const cleaned = stripQuotes(raw);
+  if (!cleaned) return { url: '', error: null };
+
+  // Ignore common placeholder values instead of crashing or making bad network calls
+  if (/^(your|replace|example|<|\$)/i.test(cleaned) || /your[-_ ]?project/i.test(cleaned)) {
+    return {
+      url: '',
+      error:
+        'VITE_SUPABASE_URL is still a placeholder. Set it to your real Project URL (https://<project-ref>.supabase.co).',
+    };
+  }
+
+  let candidate = cleaned;
+  if (!/^https?:\/\//i.test(candidate)) {
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(candidate)) {
+      candidate = `https://${candidate}`;
+    } else if (/^localhost(:\d+)?(\/.*)?$/i.test(candidate)) {
+      candidate = `http://${candidate}`;
+    } else {
+      return {
+        url: '',
+        error:
+          'VITE_SUPABASE_URL must be a valid HTTP or HTTPS URL (for example: https://<project-ref>.supabase.co).',
+      };
+    }
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return {
+        url: '',
+        error: 'VITE_SUPABASE_URL must start with https:// or http://.',
+      };
+    }
+    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
+      return {
+        url: '',
+        error: 'VITE_SUPABASE_URL has an invalid hostname.',
+      };
+    }
+    const cleanPath = parsed.pathname
+      .replace(/\/+$/, '')
+      .replace(/\/(rest|auth|realtime|storage|functions|graphql)\/v\d+$/i, '');
+    return { url: `${parsed.origin}${cleanPath}`, error: null };
+  } catch {
+    return {
+      url: '',
+      error:
+        'VITE_SUPABASE_URL must be a valid HTTP or HTTPS URL (for example: https://<project-ref>.supabase.co).',
+    };
+  }
+}
+
+// Use explicit static import.meta.env references so Vite reliably inlines them in dev and production builds,
+// while guarding against undefined import.meta.env when evaluated under Node/tsx.
+const hasMetaEnv = typeof import.meta !== 'undefined' && Boolean(import.meta.env);
+
+const rawSupabaseUrl =
+  stripQuotes(hasMetaEnv ? import.meta.env.VITE_SUPABASE_URL : undefined) ||
+  stripQuotes(hasMetaEnv ? import.meta.env.NEXT_PUBLIC_SUPABASE_URL : undefined) ||
+  readProcessEnv('VITE_SUPABASE_URL') ||
+  readProcessEnv('NEXT_PUBLIC_SUPABASE_URL');
+
+const rawSupabaseAnonKey =
+  stripQuotes(hasMetaEnv ? import.meta.env.VITE_SUPABASE_ANON_KEY : undefined) ||
+  stripQuotes(hasMetaEnv ? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY : undefined) ||
+  stripQuotes(hasMetaEnv ? import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY : undefined) ||
+  stripQuotes(hasMetaEnv ? import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY : undefined) ||
+  readProcessEnv('VITE_SUPABASE_ANON_KEY') ||
+  readProcessEnv('VITE_SUPABASE_PUBLISHABLE_KEY') ||
+  readProcessEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY') ||
+  readProcessEnv('NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY');
+
+const normalizedUrlResult = normalizeSupabaseUrl(rawSupabaseUrl);
+
+export const SUPABASE_URL = normalizedUrlResult.url;
+export const SUPABASE_ANON_KEY = rawSupabaseAnonKey;
+export const supabaseConfigError: string | null = normalizedUrlResult.error;
 
 export const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
-// Safe placeholder URL/key prevents module-load crash when env vars are not yet added.
-// All auth/DB calls check isSupabaseConfigured and display a clear setup notice instead.
+// Safe fallback URL/key guarantees createClient never throws at module load even if env vars are missing or malformed.
+const SAFE_FALLBACK_URL = 'https://placeholder.supabase.co';
+const SAFE_FALLBACK_KEY = 'public-anon-placeholder';
+
 export const supabase: SupabaseClient = createClient(
-  SUPABASE_URL || 'https://placeholder.supabase.co',
-  SUPABASE_ANON_KEY || 'public-anon-placeholder',
+  SUPABASE_URL || SAFE_FALLBACK_URL,
+  SUPABASE_ANON_KEY || SAFE_FALLBACK_KEY,
   {
     auth: {
       autoRefreshToken: true,
@@ -118,7 +191,8 @@ export const auth = {
 export async function signInWithGoogleSupabase(): Promise<void> {
   if (!isSupabaseConfigured) {
     throw new Error(
-      'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings -> Secrets and reload.'
+      supabaseConfigError ||
+        'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings -> Secrets and reload.'
     );
   }
   const redirectTo =

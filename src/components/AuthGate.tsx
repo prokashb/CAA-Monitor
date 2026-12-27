@@ -50,6 +50,7 @@ import {
   SUPABASE_ANON_KEY,
   SUPABASE_URL,
   isSupabaseConfigured,
+  supabaseConfigError,
 } from '../lib/supabase';
 import { buildCallingDeskStandaloneHtml } from '../lib/callingDeskStandaloneHtml';
 import { DailyIncrementReportView } from './DailyIncrementReportView';
@@ -389,8 +390,13 @@ export function AuthGate({
           role="alert"
           className="no-print bg-amber-50 border-b border-amber-300 px-6 lg:px-10 py-3 text-xs text-amber-950"
         >
-          <strong>Supabase setup required:</strong> Add{' '}
-          <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> and{' '}
+          <strong>Supabase setup required:</strong>{' '}
+          {supabaseConfigError ? (
+            <>
+              <span>{supabaseConfigError} </span>
+            </>
+          ) : null}
+          Add <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> and{' '}
           <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> (or{' '}
           <code className="font-mono font-semibold">NEXT_PUBLIC_*</code> equivalents) to your
           environment variables, run <code className="font-mono font-semibold">supabase/schema.sql</code>{' '}
